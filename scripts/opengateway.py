@@ -1,0 +1,955 @@
+#!/usr/bin/env python3
+"""Everything an OpenGateway key can do, one command each. Run it with --help."""
+
+from __future__ import annotations
+
+import sys
+
+if sys.version_info < (3, 9):
+    sys.exit("This skill needs Python 3.9 or newer.")
+
+import argparse
+import base64
+import getpass
+import json
+import math
+import os
+import re
+import shutil
+import time
+import traceback
+from typing import Any, Optional
+from urllib.parse import quote
+
+import og_local as local
+from og_http import (
+    Gateway,
+    NoAnswer,
+    NotSent,
+    Refused,
+    Reply,
+    Unanswered,
+    multipart,
+    read_error,
+    retry_after,
+)
+from og_local import MAYBE_BILLED, Stop, Target, load_media, load_text, once
+
+LOGIN = f'{"python" if os.name == "nt" else "python3"} "{os.path.abspath(__file__)}" login'
+MIB = 1024 * 1024
+MAX_IMAGE, MAX_IMAGES, MAX_AUDIO = 20 * MIB, 32 * MIB, 100 * MIB
+
+CHAT_MODEL = "openai/gpt-6-luna"
+TTS_MODEL = "sionic-ai/qwen3-tts-1.7b"
+STT_MODEL = "sionic-ai/qwen3-asr-1.7b"
+IMAGE_MODEL = "sionic-ai/flux-3-image-klein"
+VIDEO_MODEL = "minimax/MiniMax-H3"
+DECIDE_MODEL, DECIDE_IMAGE_MODEL = "sionic-ai/decider-4b", "sionic-ai/jev-omni"
+EMBED_MODEL = "sionic-ai/comsat-embed-ko-8b-preview"
+
+# The catalog says 0 for models that are billed per unit, so these come from their own pages on
+# opengateway.ai/models, read on this date.
+PRICES_READ = "2026-12-26"
+UNIT_PRICES = {
+    TTS_MODEL: (10 / 1e6, "$10 per 1M characters"),
+    STT_MODEL: (0.002, "$0.002 per minute of audio"),
+    IMAGE_MODEL: (0.010, "$0.010 per image"),
+    "sionic-ai/sensenova-u1.6": (0.030, "$0.030 per image"),
+}
+JOBS = {
+    "chat": {"chat_completions", "responses"},
+    "speak": {"audio_speech"},
+    "transcribe": {"audio_transcriptions"},
+    "image": {"images_generations", "images_edits"},
+    "video": {"videos"},
+    "decide": {"decisions"},
+    "embed": {"embeddings"},
+}
+IMAGE_SIZES = {"landscape": "1536x1024", "square": "1024x1024", "portrait": "1024x1536"}
+VIDEO_SIZES = {
+    "16:9": {"480p": "832x468", "768p": "1344x756", "2K": "2560x1440"},
+    "9:16": {"480p": "468x832", "768p": "756x1344", "2K": "1440x2560"},
+    "1:1": {"480p": "480x480", "768p": "768x768", "2K": "1440x1440"},
+    "4:3": {"480p": "640x480", "768p": "1024x768", "2K": "1920x1440"},
+    "3:4": {"480p": "480x640", "768p": "768x1024", "2K": "1440x1920"},
+    "21:9": {"480p": "1120x480", "768p": "1792x768", "2K": "3360x1440"},
+}
+# (use /responses, search tool): what to try first and second, without and with --web. Some models
+# are only on /responses, and OpenGateway's pages name the search tool in two ways.
+CHAT_WAYS = {
+    False: ((False, ""), (True, "")),
+    True: ((True, "web_search_preview"), (True, "web_search")),
+}
+VIDEO_DONE = ("completed", "succeeded")
+VIDEO_OVER = ("failed", "cancelled", "canceled", "expired")
+EMBED_BATCH = 128
+
+
+def show(result: Any, stream: Any = None) -> None:
+    print(json.dumps(result, ensure_ascii=False), file=stream or sys.stdout, flush=True)
+
+
+def from_stdin() -> str:
+    return sys.stdin.buffer.read().decode("utf-8-sig", "replace")
+
+
+# --- prices ------------------------------------------------------------------------------
+
+
+def number(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def dollars(value: float) -> str:
+    return f"${value:.4f}".rstrip("0").rstrip(".") if value < 1 else f"${value:.2f}"
+
+
+def price_text(model: dict[str, Any]) -> str:
+    """One line on what a catalog model costs."""
+    model_id, pricing = str(model.get("id") or ""), model.get("pricing") or {}
+    if pricing.get("video_per_second"):
+        rates = pricing["video_per_second"].items()
+        return ", ".join(f"{dollars(number(price))} per second at {size}" for size, price in rates)
+    prompt, completion = number(pricing.get("prompt")), number(pricing.get("completion"))
+    if prompt or completion:
+        text = f"{dollars(prompt * 1e6)} in"
+        text += f", {dollars(completion * 1e6)} out" if completion else ""
+        discount = pricing.get("discount_percent")
+        return f"{text} per 1M tokens" + (f" ({discount}% off included)" if discount else "")
+    if model_id in UNIT_PRICES:
+        return f"{UNIT_PRICES[model_id][1]} (read {PRICES_READ})"
+    return f"not in the catalog; see https://opengateway.ai/models/{model_id}"
+
+
+def catalog(gateway: Gateway) -> list[dict[str, Any]]:
+    models = gateway.look_up("/models").get("data") or []
+    return [model for model in models if isinstance(model, dict) and model.get("id")]
+
+
+def cost(
+    gateway: Gateway, model: str, *, units: float = 0, size: str = "", usage: Any = None
+) -> dict[str, Any]:
+    """The cost as OpenGateway reports it, else worked out, else the price."""
+    usage = usage if isinstance(usage, dict) else {}
+    if usage.get("cost") is not None:
+        return {"cost_usd": usage["cost"]}
+    if model in UNIT_PRICES and units:
+        return {"estimated_cost_usd": round(UNIT_PRICES[model][0] * units, 6)}
+    entry: dict[str, Any] = {"id": model}
+    if model not in UNIT_PRICES:
+        try:
+            entry = next((m for m in catalog(gateway) if m["id"] == model), entry)
+        except Stop:
+            pass  # A missing price must not hide a result that was paid for.
+    pricing = entry.get("pricing") or {}
+    for name, rate in (pricing.get("video_per_second") or {}).items():
+        if name.lower() == size.lower():
+            return {"estimated_cost_usd": round(number(rate) * units, 4)}
+    tokens_in = number(usage.get("prompt_tokens", usage.get("input_tokens")))
+    tokens_out = number(usage.get("completion_tokens", usage.get("output_tokens")))
+    total = tokens_in * number(pricing.get("prompt"))
+    total += tokens_out * number(pricing.get("completion"))
+    return {"estimated_cost_usd": round(total, 8)} if total else {"price": price_text(entry)}
+
+
+def dry_run(args: argparse.Namespace, gateway: Gateway, model: str, **about: Any) -> bool:
+    if args.dry_run:
+        price = cost(gateway, model, **about)
+        show({"dry_run": "Nothing was sent or billed.", "model": model, **price})
+    return bool(args.dry_run)
+
+
+# --- chat --------------------------------------------------------------------------------
+
+
+def chat(args: argparse.Namespace, gateway: Gateway) -> None:
+    parts = [from_stdin() if args.prompt == "-" else args.prompt or ""]
+    parts += [f"--- {os.path.basename(path)} ---\n{load_text(path)}" for path in args.file]
+    prompt = "\n\n".join(part for part in parts if part.strip())
+    if not prompt:
+        raise Stop("Give a prompt, or --file with a text file.")
+    images, target = data_urls(args.image), Target(args.out, "chat") if args.out else None
+    if dry_run(args, gateway, args.model):
+        return
+    options = (args.system, args.max_tokens, args.temperature, args.effort, args.json, args.web)
+
+    def work() -> dict[str, Any]:
+        first, second = CHAT_WAYS[bool(args.web)]
+        try:
+            return read_chat(gateway.post(*chat_request(args, prompt, images, *first)))
+        except Refused as exc:
+            # These two refusals cost nothing, because no model has started.
+            wrong_tool = args.web and exc.status in (400, 422) and "web_search" in exc.message
+            if exc.error != "unsupported_endpoint" and not wrong_tool:
+                raise
+        return read_chat(gateway.post(*chat_request(args, prompt, images, *second)))
+
+    result, new = once("chat", [args.model, prompt, images, options], work, again=args.again)
+    usage = result.pop("usage", None)
+    answer = result.pop("text")
+    if new:
+        result.update(cost(gateway, args.model, usage=usage))
+        if args.web and "cost_usd" not in result:
+            result["note"] = f"Searches cost extra, about $0.01 each; see: cost {result.get('id')}"
+    give_text(answer or "(The model returned no text.)", target, "md", result)
+
+
+def give_text(words: str, target: Optional[Target], ext: str, details: dict[str, Any]) -> None:
+    """Text goes to the file that was asked for, or else to stdout with the details apart."""
+    if target:
+        known = target.asked if target.asked in ("md", "txt", "json", "html", "csv") else ext
+        details["saved_to"] = [target.save(words.encode("utf-8"), known)]
+        details["characters"] = len(words)
+        show(details)
+        return
+    print(words, flush=True)
+    show(details, sys.stderr)
+
+
+def data_urls(paths: list[str]) -> list[str]:
+    """Pictures as data URLs, within OpenGateway's limits for one request."""
+    found = [load_media(path, ("image/",), MAX_IMAGE) for path in paths]
+    if sum(len(raw) for _, raw, _ in found) > MAX_IMAGES:
+        raise Stop("All images together may be at most 32 MiB.")
+    return [f"data:{mime};base64,{base64.b64encode(raw).decode()}" for _, raw, mime in found]
+
+
+def chat_request(
+    args: argparse.Namespace, prompt: str, images: list[str], responses: bool, search: str
+) -> tuple[str, dict[str, Any]]:
+    body: dict[str, Any] = {"model": args.model, "stream": True}
+    if args.temperature is not None:
+        body["temperature"] = args.temperature
+    if responses:
+        parts = [{"type": "input_image", "image_url": url} for url in images]
+        parts.append({"type": "input_text", "text": prompt})
+        body["input"] = [{"type": "message", "role": "user", "content": parts}]
+        if args.system:
+            body["instructions"] = args.system
+        if args.max_tokens:
+            body["max_output_tokens"] = args.max_tokens
+        if args.effort:
+            body["reasoning"] = {"effort": args.effort}
+        if args.json:
+            body["text"] = {"format": {"type": "json_object"}}
+        if search:
+            # Without "required" the model may answer from memory and make up addresses.
+            body.update(tools=[{"type": search}], tool_choice="required")
+        return "/responses", body
+    content: Any = prompt
+    if images:
+        content = [{"type": "image_url", "image_url": {"url": url}} for url in images]
+        content.append({"type": "text", "text": prompt})
+    system = [{"role": "system", "content": args.system}] if args.system else []
+    body["messages"] = system + [{"role": "user", "content": content}]
+    body["stream_options"] = {"include_usage": True}
+    if args.max_tokens:
+        body["max_completion_tokens"] = args.max_tokens
+    if args.effort:
+        body["reasoning_effort"] = args.effort
+    if args.json:
+        body["response_format"] = {"type": "json_object"}
+    return "/chat/completions", body
+
+
+def read_chat(reply: Reply) -> dict[str, Any]:
+    """Collect a streamed answer of either endpoint."""
+    said: list[str] = []
+    facts: dict[str, Any] = {}
+    ended, trouble = False, "the stream ended early"
+    try:
+        with reply:
+            for event in reply.events():
+                kind = str(event.get("type") or "")
+                error = event.get("error")
+                if error or kind in ("error", "response.failed"):
+                    error = error or (event.get("response") or {}).get("error") or event
+                    trouble = error.get("message") if isinstance(error, dict) else error
+                    ended = False
+                    break
+                if event.get("done"):
+                    ended = True
+                    break
+                if kind.startswith("response.") or event.get("object") == "response":
+                    ended = read_response_event(event, kind, said, facts) or ended
+                else:
+                    ended = read_chat_event(event, said, facts) or ended
+    except NoAnswer as exc:
+        trouble = str(exc)
+    if not ended:
+        message = f"The answer broke off ({str(trouble or 'the model failed')[:400]}). What was "
+        message += "produced is billed, and it was not asked again. Tell the user."
+        if facts.get("id"):
+            message += f" cost {facts['id']} shows what it cost."
+        if said:
+            message += f"\nReceived so far:\n{''.join(said)}"
+        raise Stop(message, MAYBE_BILLED)
+    if facts.get("finish") in ("length", "max_output_tokens"):
+        facts["note"] = "Cut off at the token limit; raise --max-tokens if it matters."
+    return {"text": "".join(said), **facts}
+
+
+def read_chat_event(event: dict[str, Any], said: list[str], facts: dict[str, Any]) -> bool:
+    ended = False
+    facts.update({name: event[name] for name in ("id", "model", "usage") if event.get(name)})
+    for choice in event.get("choices") or []:
+        part = choice.get("delta") or choice.get("message") or {}
+        content = part.get("content")
+        if isinstance(content, list):
+            content = "".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+        said.append(str(content or ""))
+        if choice.get("finish_reason"):
+            facts["finish"], ended = choice["finish_reason"], True
+    return ended
+
+
+def read_response_event(
+    event: dict[str, Any], kind: str, said: list[str], facts: dict[str, Any]
+) -> bool:
+    if kind == "response.output_text.delta":
+        said.append(str(event.get("delta") or ""))
+    response = event.get("response") if kind else event
+    if not isinstance(response, dict):
+        return False
+    facts.update({name: response[name] for name in ("id", "model", "usage") if response.get(name)})
+    if kind not in ("", "response.completed", "response.incomplete"):
+        return False
+    facts["finish"] = response.get("status") or "completed"
+    if facts["finish"] == "incomplete":
+        facts["finish"] = (response.get("incomplete_details") or {}).get("reason") or "incomplete"
+    texts, sources = [], []
+    for item in response.get("output") or []:
+        for part in (item.get("content") or []) if isinstance(item, dict) else []:
+            if isinstance(part, dict) and part.get("type") == "output_text":
+                texts.append(str(part.get("text") or ""))
+                sources += [note.get("url") for note in part.get("annotations") or []]
+    if not said:
+        said += texts
+    if any(sources):
+        facts["sources"] = list(dict.fromkeys(filter(None, sources)))
+    return True
+
+
+# --- speech ------------------------------------------------------------------------------
+
+
+def one_text(args: argparse.Namespace) -> str:
+    if bool(args.text) == bool(args.file):
+        raise Stop("Give the text, or --file with a text file.")
+    text = from_stdin() if args.text == "-" else args.text or load_text(args.file)
+    if not text.strip():
+        raise Stop("The text is empty.")
+    return text
+
+
+def media(args: argparse.Namespace, target: Target, result: dict[str, Any], new: bool) -> None:
+    """Report saved files; an earlier result is copied when it is now wanted elsewhere."""
+    if not new and args.out:
+        result["saved_to"] = [copy(path, target) for path in result["saved_to"]]
+    show(result)
+
+
+def copy(source: str, target: Target) -> str:
+    handle, path = target.create(os.path.splitext(source)[1][1:])
+    with handle, open(source, "rb") as original:
+        shutil.copyfileobj(original, handle)
+    return path
+
+
+def speak(args: argparse.Namespace, gateway: Gateway) -> None:
+    text, target = one_text(args), Target(args.out, "speech")
+    if dry_run(args, gateway, args.model, units=len(text)):
+        return
+    asked = {"ogg": "opus"}.get(target.asked, target.asked)
+    body: dict[str, Any] = {
+        "model": args.model,
+        "voice": args.voice or voice_for(text),
+        "language": args.language,
+        "input": text,
+        "response_format": args.format or (asked if asked in ("wav", "flac", "opus") else "mp3"),
+    }
+    if args.speed != 1:
+        body["speed"] = args.speed
+
+    def work() -> dict[str, Any]:
+        try:
+            with gateway.post("/audio/speech", body) as reply:
+                raw = b"".join(reply.chunks())
+        except NoAnswer as exc:
+            raise Unanswered(str(exc)) from None
+        mime = local.sniff(raw)
+        if not mime.startswith("audio/"):
+            raise Unanswered("no audio came back")
+        ext = "opus" if target.asked == "opus" else local.extension(mime, "mp3")
+        return {"saved_to": [target.save(raw, ext)], "voice": body["voice"]}
+
+    result, new = once("speak", [body], work, again=args.again)
+    if new:
+        result.update(cost(gateway, args.model, units=len(text)))
+    media(args, target, result, new)
+
+
+def voice_for(words: str) -> str:
+    if re.search(r"[\uac00-\ud7a3]", words):
+        return "sohee"
+    if re.search(r"[\u3040-\u30ff]", words):
+        return "ono_anna"
+    return "vivian" if re.search(r"[\u4e00-\u9fff]", words) else "ryan"
+
+
+def transcribe(args: argparse.Namespace, gateway: Gateway) -> None:
+    name, raw, mime = load_media(args.audio, ("audio/", "video/"), MAX_AUDIO)
+    target = Target(args.out, "transcript") if args.out else None
+    if dry_run(args, gateway, args.model):
+        return
+    fields = {"model": args.model, "language": args.language, "prompt": args.prompt}
+    fields = {key: value for key, value in fields.items() if value}
+
+    def work() -> dict[str, Any]:
+        body, kind = multipart(fields, [("file", name, raw, mime)])
+        payload = gateway.post_json("/audio/transcriptions", body, kind)
+        return {"text": str(payload.get("text") or "")}
+
+    result, new = once("transcribe", [fields, raw], work, again=args.again)
+    words = result.pop("text")
+    if new:
+        result.update(cost(gateway, args.model))
+    give_text(words if words.strip() else "(No speech was recognised.)", target, "txt", result)
+
+
+# --- pictures ----------------------------------------------------------------------------
+
+
+def image(args: argparse.Namespace, gateway: Gateway) -> None:
+    size = IMAGE_SIZES.get(args.size, args.size)
+    if size != "auto" and not re.fullmatch(r"\d{2,5}x\d{2,5}", size):
+        raise Stop("--size must be landscape, square, portrait, auto or WIDTHxHEIGHT.")
+    sources = [load_media(path, ("image/",), MAX_IMAGE) for path in args.source]
+    if sum(len(raw) for _, raw, _ in sources) > MAX_IMAGES:
+        raise Stop("All images together may be at most 32 MiB.")
+    target = Target(args.out, "image")
+    if dry_run(args, gateway, args.model, units=args.n):
+        return
+    asked = {"jpg": "jpeg"}.get(target.asked, target.asked)
+    fields = {
+        "model": args.model,
+        "prompt": args.prompt,
+        "size": size,
+        "n": args.n if args.n > 1 else None,
+        "quality": args.quality,
+        "background": args.background,
+        "output_format": args.format or (asked if asked in ("png", "jpeg", "webp") else None),
+    }
+    fields = {key: value for key, value in fields.items() if value}
+
+    def work() -> dict[str, Any]:
+        if sources:
+            body, kind = multipart(fields, [("image", *source) for source in sources])
+            payload = gateway.post_json("/images/edits", body, kind)
+        else:
+            payload = gateway.post_json("/images/generations", fields)
+        paths, trouble = [], "no picture came back"
+        for item in payload.get("data") or []:
+            try:
+                paths.append(save_picture(gateway, item, target))
+            except (NoAnswer, NotSent, ValueError) as exc:
+                trouble = str(exc)
+        if not paths:
+            raise Unanswered(trouble)
+        return {"saved_to": paths, "size": str(payload.get("size") or size)}
+
+    # "--out cat.png" asks for what most models make anyway, so it is not another request.
+    request = [{"output_format": "png", **fields}, *(raw for _, raw, _ in sources)]
+    result, new = once("image", request, work, again=args.again)
+    if new:
+        result.update(cost(gateway, args.model, units=len(result["saved_to"])))
+        if len(result["saved_to"]) < args.n:
+            result["note"] = f"Only {len(result['saved_to'])} of {args.n} pictures arrived."
+    media(args, target, result, new)
+
+
+def save_picture(gateway: Gateway, item: dict[str, Any], target: Target) -> str:
+    if item.get("b64_json"):
+        data = str(item["b64_json"])
+        raw = base64.b64decode(data.partition("base64,")[2] or data)
+        return target.save(raw, local.extension(local.sniff(raw), "png"))
+    known = target.asked in ("png", "jpg", "jpeg", "webp")
+    return gateway.download(str(item.get("url") or ""), target, target.asked if known else "png")
+
+
+# --- video -------------------------------------------------------------------------------
+
+
+def video(args: argparse.Namespace, gateway: Gateway) -> None:
+    if not 4 <= args.seconds <= 15:
+        raise Stop("--seconds must be 4 to 15.")
+    source = load_media(args.image, ("image/",), MAX_IMAGE) if args.image else None
+    if dry_run(args, gateway, args.model, units=args.seconds, size=args.resolution):
+        return
+    fields = {
+        "model": args.model,
+        "prompt": args.prompt,
+        "seconds": args.seconds,
+        "size": VIDEO_SIZES[args.ratio][args.resolution],
+    }
+
+    def work() -> dict[str, Any]:
+        if source:
+            body, kind = multipart(fields, [("input_reference", *source)])
+            payload = gateway.post_json("/videos", body, kind)
+        else:
+            payload = gateway.post_json("/videos", fields)
+        if not payload.get("id"):
+            raise Unanswered("it had no job ID")
+        about = {"prompt": args.prompt[:200], "seconds": args.seconds, "size": fields["size"]}
+        return {"job_id": str(payload["id"]), "status": payload.get("status") or "queued", **about}
+
+    request = [fields, source[1] if source else b""]
+    result, new = once("video", request, work, again=args.again)
+    if new:
+        result.update(cost(gateway, args.model, units=args.seconds, size=args.resolution))
+    if not result.get("saved_to"):
+        result["next"] = f"It renders for minutes. Fetch it with: video-status {result['job_id']}"
+    show(result)
+
+
+def video_status(args: argparse.Namespace, gateway: Gateway) -> None:
+    known = [
+        dict(record.get("result") or {}, ordered=local.ago(record["at"]))
+        for record in local.videos()
+    ]
+    if not args.job_id:
+        show({"orders": known[:10]})
+        return
+    job_id = args.job_id.strip()
+    order = next((entry for entry in known if entry.get("job_id") == job_id), {"job_id": job_id})
+    target = Target(args.out, "video")
+    if order.get("saved_to") and os.path.isfile(order["saved_to"][0]):
+        media(args, target, order, new=False)
+        return
+    path = f"/videos/{quote(job_id, safe='')}"
+    deadline = time.monotonic() + args.wait
+    while True:
+        job = read_job(gateway, path)
+        status = str(job.get("status") or "unknown").lower()
+        if status in VIDEO_DONE + VIDEO_OVER or time.monotonic() >= deadline:
+            break
+        time.sleep(min(6.0, max(0.5, deadline - time.monotonic())))
+    order["status"] = status
+    if status in VIDEO_OVER:
+        local.update_video(job_id, over=True, status=status)
+        error = job.get("error")
+        reason = error.get("message") if isinstance(error, dict) else error
+        raise Stop(f"The video job ended as {status}: {reason or 'no reason given'}.")
+    if status in VIDEO_DONE:
+        order["saved_to"] = [fetch_video(gateway, path, job, target)]
+        local.update_video(job_id, status=status, saved_to=order["saved_to"])
+    else:
+        order["progress"] = job.get("progress")
+        order["next"] = "Not ready yet. Run this again in a minute; never order it again."
+    show(order)
+
+
+def read_job(gateway: Gateway, path: str) -> dict[str, Any]:
+    """The job as OpenGateway sees it, or ``{}`` for trouble that may pass."""
+    try:
+        return gateway.look_up(path)
+    except Refused as exc:
+        if exc.status >= 500 or exc.status in (408, 425, 429):
+            return {}
+        raise
+    except Stop:
+        return {}
+
+
+def fetch_video(gateway: Gateway, path: str, job: dict[str, Any], target: Target) -> str:
+    places = [f"{gateway.base}{path}/content", str(job.get("url") or job.get("video_url") or "")]
+    trouble = ""
+    for attempt in range(3):
+        time.sleep(2.0 * attempt)
+        for url in filter(None, places):
+            try:
+                return gateway.download(url, target, "mp4")
+            except (NoAnswer, NotSent) as exc:
+                trouble = str(exc)
+    raise Stop(
+        f"The video is finished, but the download failed ({trouble}). Nothing is lost: run "
+        "video-status again later. Don't order the video again."
+    )
+
+
+# --- judgments and vectors ---------------------------------------------------------------
+
+
+def decide(args: argparse.Namespace, gateway: Gateway) -> None:
+    state: Any = one_text(args)
+    if state.lstrip()[:1] in ("{", "["):
+        try:
+            state = json.loads(state)  # So that questions can point at fields.
+        except ValueError:
+            pass
+    questions = read_questions(args)
+    images, frames = data_urls(args.image), data_urls(args.frame)
+    model = args.model or (DECIDE_IMAGE_MODEL if images or frames else DECIDE_MODEL)
+    if dry_run(args, gateway, model):
+        return
+    body: dict[str, Any] = {"model": model, "state": state, "questions": questions}
+    if images:
+        body["images"] = images
+    if frames:
+        body["videos"] = [{"frames": frames, "fps": args.fps}]
+
+    def work() -> dict[str, Any]:
+        payload = gateway.post_json("/decisions", body)
+        if not isinstance(payload.get("answers"), dict):
+            raise Unanswered("it had no answers")
+        return {"answers": payload["answers"], "model": model, "usage": payload.get("usage")}
+
+    result, new = once("decide", [body], work, again=args.again)
+    usage = result.pop("usage", None)
+    for name, answer in result["answers"].items():
+        if isinstance(answer, dict) and answer.get("type") == "noul":
+            answer = {"probability_of_yes": answer.get("noul")}
+        question = (questions.get(name) or {}).get("instructions")
+        result["answers"][name] = {"question": question, **answer}
+    if new:
+        result.update(cost(gateway, model, usage=usage))
+    show(result)
+
+
+def read_questions(args: argparse.Namespace) -> dict[str, Any]:
+    questions: dict[str, Any] = {}
+    if args.questions:
+        try:
+            questions = json.loads(load_text(args.questions))
+        except ValueError:
+            pass
+        if not questions or not isinstance(questions, dict):
+            raise Stop("--questions must be a JSON file with an object of questions; see --help.")
+    for kind, text in args.asked:
+        question, *options = [part.strip() for part in text.split("|")]
+        options = [option for option in options if option]
+        entry: dict[str, Any] = {"type": kind, "instructions": question}
+        if kind != "noul" and len(options) < 2:
+            raise Stop(f"Give two or more options after the question: {question!r} | one | two")
+        if kind == "choice":
+            pairs = [option.partition(" = ") for option in options]
+            entry["criteria"] = {name.strip(): about.strip() or None for name, _, about in pairs}
+        elif kind == "score":
+            entry["criteria"] = options
+        questions[f"q{len(questions) + 1}"] = entry
+    if not 1 <= len(questions) <= 64:
+        raise Stop("Ask 1 to 64 questions with --ask, --choose, --rate or --questions.")
+    return questions
+
+
+def embed(args: argparse.Namespace, gateway: Gateway) -> None:
+    texts = list(args.text)
+    if args.file:
+        content = load_text(args.file)
+        try:
+            found = json.loads(content)
+        except ValueError:
+            found = content.splitlines()
+        texts += [str(line) for line in (found if isinstance(found, list) else [content])]
+    texts = [text for text in texts if text.strip()]
+    if not texts:
+        raise Stop("Give texts, or --file with one text per line or a JSON list.")
+    target = Target(args.out, "embeddings") if args.out or not args.query else None
+    if dry_run(args, gateway, args.model):
+        return
+    usage: dict[str, float] = {}
+    asked = vectors(args, gateway, [args.query], "query", usage) if args.query else []
+    found = vectors(args, gateway, texts, args.input_type, usage)
+    result: dict[str, Any] = {"count": len(found), "dimensions": len(found[0]), "model": args.model}
+    if args.query:
+        scores = sorted(((cosine(asked[0], v), i) for i, v in enumerate(found)), reverse=True)
+        result["ranking"] = [
+            {"index": i, "score": round(score, 4), "text": texts[i][:160]}
+            for score, i in scores[: args.top]
+        ]
+    if target:
+        rows = [{"text": text, "embedding": vector} for text, vector in zip(texts, found)]
+        full = {"model": args.model, "data": rows}
+        if args.query:
+            full.update(query=args.query, query_embedding=asked[0])
+        raw = json.dumps(full, ensure_ascii=False).encode("utf-8")
+        result["saved_to"] = [target.save(raw, "json")]
+    free = {"note": "Same request as before: nothing was billed now."}
+    show({**result, **(cost(gateway, args.model, usage=usage) if usage else free)})
+
+
+def vectors(
+    args: argparse.Namespace, gateway: Gateway, texts: list[str], kind: str, usage: dict[str, float]
+) -> list[list[float]]:
+    """Embed in batches. Each batch is remembered, so a later failure never bills it again."""
+    found: list[list[float]] = []
+    for start in range(0, len(texts), EMBED_BATCH):
+        batch = texts[start : start + EMBED_BATCH]
+        body: dict[str, Any] = {"model": args.model, "input": batch, "extra": {"input_type": kind}}
+        if args.dimensions:
+            body["dimensions"] = args.dimensions
+
+        def work() -> dict[str, Any]:
+            payload = gateway.post_json("/embeddings", body)
+            try:
+                items = sorted(payload["data"], key=lambda item: int(item.get("index", 0)))
+                rows = [[float(x) for x in item["embedding"]] for item in items]
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise Unanswered("the vectors had an unexpected form") from None
+            if len(rows) != len(batch):
+                raise Unanswered(f"{len(rows)} vectors came for {len(batch)} texts")
+            return {"vectors": rows, "usage": payload.get("usage") or {"input_tokens": 0}}
+
+        result, new = once("embed", [body], work, again=args.again, fixed=True)
+        found += result["vectors"]
+        for name, value in result["usage"].items() if new else ():
+            usage[name] = usage.get(name, 0) + number(value)
+    return found
+
+
+def cosine(a: list[float], b: list[float]) -> float:
+    length = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(x * x for x in b))
+    return sum(x * y for x, y in zip(a, b)) / length if length else 0.0
+
+
+# --- free look-ups -----------------------------------------------------------------------
+
+
+def balance(args: argparse.Namespace, gateway: Gateway) -> None:
+    show(gateway.look_up("/credits"))
+
+
+def models(args: argparse.Namespace, gateway: Gateway) -> None:
+    wanted, lines = JOBS.get(args.job or "", set()), []
+    for model in catalog(Gateway() if args.all else gateway):
+        endpoints = set(model.get("endpoints") or [])
+        if str(model.get("status")).lower() != "active" or (wanted and not wanted & endpoints):
+            continue
+        if (args.search or "").lower() not in model["id"].lower():
+            continue
+        jobs = [job for job, names in JOBS.items() if names & endpoints]
+        reads = (model.get("modalities") or {}).get("input") or []
+        facts = [model["id"], price_text(model), ", ".join(jobs)]
+        facts += [f"reads {', '.join(reads)}"] if reads else []
+        facts += [f"context {model['context_window']}"] if model.get("context_window") else []
+        lines.append(" | ".join(facts))
+    print("\n".join(sorted(lines)) or "No model fits.")
+
+
+def cost_of(args: argparse.Namespace, gateway: Gateway) -> None:
+    for attempt in range(4):
+        with gateway.get("/generation", {"id": args.id}) as reply:
+            if reply.status == 200:
+                try:
+                    payload = reply.json()
+                except NoAnswer as exc:
+                    raise Stop(f"OpenGateway's answer could not be read: {exc}.") from None
+                show(payload.get("data") or payload)
+                return
+            code, message = read_error(reply)
+            pending = reply.status == 404 and code in ("generation_pending", "generation_not_found")
+            if not pending or attempt == 3:
+                raise Refused(reply.status, code, message, paid=False)
+            wait = retry_after(reply, 2.0)
+        time.sleep(wait)
+
+
+def login(args: argparse.Namespace) -> None:
+    if not sys.stdin.isatty():
+        raise Stop(
+            "The key is typed in without being shown, so the user has to run this in their own "
+            f"terminal, never through the agent or the chat:\n  {LOGIN}"
+        )
+    key = local.check_key(getpass.getpass("OpenGateway API key (it stays hidden): ").strip())
+    credits = Gateway(key).look_up("/credits")
+    local.save_key(key)
+    print(f"Saved. The balance is ${number(credits.get('balance')):.2f}.")
+
+
+# --- the command line --------------------------------------------------------------------
+
+
+def parser() -> argparse.ArgumentParser:
+    main_parser = argparse.ArgumentParser(
+        prog="opengateway.py",
+        description="Use OpenGateway with the user's own key. Results go to the current folder or "
+        "--out, never over an existing file.",
+        epilog="Exit codes: 0 done; 1 failed, and this command billed nothing; 2 wrong options; "
+        "3 it may have been billed, so tell the user before repeating it.",
+    )
+    commands = main_parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def add(name: str, run: Any, about: str, model: Optional[str] = None, **more: Any) -> Any:
+        command = commands.add_parser(name, help=about, description=about, **more)
+        command.set_defaults(run=run, dry_run=False)
+        if model is not None:
+            shown = model or f"{DECIDE_MODEL}, or {DECIDE_IMAGE_MODEL} with pictures"
+            command.add_argument("--model", default=model, help=f"default {shown}")
+            command.add_argument(
+                "--dry-run", action="store_true", help="show the price, send nothing"
+            )
+            command.add_argument(
+                "--again",
+                action="store_true",
+                help="send and bill the very same request once more; only when the user wants that",
+            )
+        return command
+
+    out = {"metavar": "PATH", "help": "folder or file for the result"}
+    text_file = {"metavar": "PATH", "help": "read the text from a file"}
+    several: dict[str, Any] = {"action": "append", "default": [], "metavar": "PATH"}
+
+    c = add("chat", chat, "Ask a model. Paid per token.", CHAT_MODEL)
+    c.add_argument("prompt", nargs="?", help='the whole request, or "-" to read it from stdin')
+    c.add_argument("--file", **several, help="add a text file; repeatable")
+    c.add_argument("--image", **several, help="show a picture; repeatable")
+    c.add_argument("--web", action="store_true", help="search the web, about $0.01 a search")
+    c.add_argument("--system", help="standing instructions")
+    c.add_argument("--effort", help="reasoning effort: none, minimal, low, medium, high, xhigh")
+    c.add_argument("--max-tokens", type=int)
+    c.add_argument("--temperature", type=float)
+    c.add_argument("--json", action="store_true", help="ask for a JSON object")
+    c.add_argument("--out", metavar="PATH", help="save the answer there instead of printing it")
+
+    c = add("speak", speak, "Text to speech. $10 per 1M characters.", TTS_MODEL)
+    c.add_argument("text", nargs="?", help='the words, or "-" to read them from stdin')
+    c.add_argument("--file", **text_file)
+    c.add_argument(
+        "--voice",
+        help="sohee, ryan, aiden, serena, vivian, dylan, eric, uncle_fu or ono_anna; the default "
+        "fits the text's language",
+    )
+    c.add_argument("--language", default="Auto", help="such as Korean or English")
+    c.add_argument("--speed", type=float, default=1, help="0.25 to 4")
+    c.add_argument("--format", choices=["mp3", "wav", "opus", "flac"])
+    c.add_argument("--out", **out)
+
+    about = "Speech to text, up to 100 MiB. $0.002 per minute."
+    c = add("transcribe", transcribe, about, STT_MODEL)
+    c.add_argument("audio", help="an audio or video file")
+    c.add_argument("--language", help="code such as ko or en")
+    c.add_argument("--prompt", help="names and terms that occur in it")
+    c.add_argument("--out", metavar="PATH", help="save the text there instead of printing it")
+
+    c = add("image", image, "Make or edit pictures. Default model $0.010 each.", IMAGE_MODEL)
+    c.add_argument("prompt", help="what to show, or what to change")
+    c.add_argument(
+        "--from", dest="source", **several, help="a picture to edit; repeatable, to combine several"
+    )
+    c.add_argument("--size", default="landscape", help="landscape, square, portrait, auto or WxH")
+    c.add_argument(
+        "--n", type=int, choices=range(1, 11), default=1, metavar="1-10", help="how many"
+    )
+    some = "some models only"
+    c.add_argument("--quality", choices=["auto", "low", "medium", "high"], help=some)
+    c.add_argument("--background", choices=["auto", "transparent", "opaque"], help=some)
+    c.add_argument("--format", choices=["png", "jpeg", "webp"], help=some)
+    c.add_argument("--out", **out)
+
+    about = (
+        "Order a video; returns a job ID. $0.038, $0.08 or $0.13 per second at 480p, 768p or 2K."
+    )
+    c = add("video", video, about, VIDEO_MODEL)
+    c.add_argument("prompt", help="what happens, with camera and mood")
+    c.add_argument("--image", metavar="PATH", help="a picture to start from")
+    c.add_argument("--seconds", type=int, default=6, help="4 to 15, default 6")
+    c.add_argument("--ratio", choices=list(VIDEO_SIZES), default="16:9")
+    c.add_argument("--resolution", choices=["480p", "768p", "2K"], default="768p")
+
+    c = add("video-status", video_status, "Fetch an ordered video, or list the orders. Free.")
+    c.add_argument("job_id", nargs="?")
+    c.add_argument("--wait", type=int, default=45, metavar="SECONDS", help="default 45")
+    c.add_argument("--out", **out)
+
+    about = (
+        "Probabilities, choices and scores about a text or pictures. Paid per token, very cheap."
+    )
+    c = add(
+        "decide",
+        decide,
+        about,
+        "",
+        epilog='A --questions file holds {"id": {"type": "noul", "instructions": "Is it spam?", '
+        '"criteria": {"true": "...", "false": "..."}}}. For "choice", criteria maps options to '
+        'descriptions or null; for "score" it lists the levels from low to high.',
+    )
+    c.add_argument("text", nargs="?", help='what is judged: text or JSON, or "-" for stdin')
+    c.add_argument("--file", **text_file)
+    c.set_defaults(asked=[])
+    for flag, kind, example in (
+        ("--ask", "noul", '"yes/no question"'),
+        ("--choose", "choice", '"question | option = when it applies | option"'),
+        ("--rate", "score", '"question | lowest level | ... | highest level"'),
+    ):
+        c.add_argument(
+            flag,
+            dest="asked",
+            action="append",
+            metavar="Q",
+            help=f"{example}; repeatable",
+            type=lambda text, kind=kind: (kind, text),
+        )
+    c.add_argument("--questions", metavar="PATH", help="JSON file, for exact criteria")
+    c.add_argument("--image", **several, help="up to 8")
+    c.add_argument("--frame", **several, help="video frames in order")
+    c.add_argument("--fps", type=float, default=1.0, help="of the frames")
+
+    about = "Vectors to a JSON file, or a ranking by --query. Paid per token."
+    c = add("embed", embed, about, EMBED_MODEL)
+    c.add_argument("text", nargs="*")
+    c.add_argument("--file", metavar="PATH", help="one text per line, or a JSON list")
+    c.add_argument("--query", help="rank the texts by how well they match this")
+    c.add_argument("--top", type=int, default=20, help="how many of the ranking to show")
+    c.add_argument("--input-type", choices=["document", "query"], default="document")
+    c.add_argument("--dimensions", type=int, help="2048 or 4096")
+    c.add_argument("--out", **out)
+
+    add("balance", balance, "Balance and spending limits. Free.")
+    c = add("models", models, "Models and prices. Free.")
+    c.add_argument("--for", dest="job", choices=list(JOBS))
+    c.add_argument("--search", help="part of an ID")
+    c.add_argument("--all", action="store_true", help="also models this key may not use")
+    c = add("cost", cost_of, "What one chat answer really cost. Free.")
+    c.add_argument("id", help="the id that chat printed")
+    add("login", login, "Save the API key. Only the user runs this, in their own terminal.")
+    return main_parser
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    args = parser().parse_args()
+    key = ""
+    try:
+        if args.run is login:
+            login(args)
+            return 0
+        try:
+            key = local.read_key(LOGIN)
+        except Stop:
+            if args.run is not models and not args.dry_run:
+                raise  # Prices are public.
+        args.run(args, Gateway(key))
+        return 0
+    except Stop as stop:
+        message, code = str(stop), stop.code
+    except BrokenPipeError:  # Somebody read only the start of the output, as "| head" does.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
+    except KeyboardInterrupt:
+        message = "Stopped. A paid request that was already sent may still be billed."
+        code = MAYBE_BILLED
+    except Exception as exc:
+        traceback.print_exc()
+        message = f"Unexpected {type(exc).__name__}. A paid request may have been billed."
+        code = MAYBE_BILLED
+    print("Error: " + (message.replace(key, "[API key]") if key else message), file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

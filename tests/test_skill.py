@@ -1,0 +1,527 @@
+"""Runs the script the way an agent does, as a separate command, against a fake OpenGateway."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from fake_gateway import KEY, MP3, MP4, WAV, Gateway, error, hang_up, png, slow
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, "scripts", "opengateway.py")
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.folder = os.path.realpath(tempfile.mkdtemp(prefix="og-skill-"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.home, self.work = self.make("home"), self.make("work")
+        self.gateway = Gateway()
+        self.addCleanup(self.gateway.close)
+        self.save_key(KEY)
+
+    def make(self, name):
+        path = os.path.join(self.folder, name)
+        os.makedirs(path)
+        return path
+
+    def save_key(self, key):
+        path = os.path.join(self.home, ".config", "opengateway", "key")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(key + "\n")
+        return path
+
+    def environment(self):
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        env.pop("OPENGATEWAY_API_KEY", None)
+        env.update(HOME=self.home, USERPROFILE=self.home, OPENGATEWAY_BASE_URL=self.gateway.url)
+        return env
+
+    def start(self, *args, cwd=None, **env):
+        return subprocess.Popen(
+            [sys.executable, SCRIPT, *args],
+            cwd=cwd or self.work,
+            env={**self.environment(), **env},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    def run_it(self, *args, code=0, stdin=b"", **more):
+        process = self.start(*args, **more)
+        out, err = (raw.decode("utf-8") for raw in process.communicate(stdin, timeout=60))
+        self.assertEqual(process.returncode, code, f"{args}\n{out}\n{err}")
+        self.assertNotIn(KEY, out + err)
+        self.assertNotIn("Traceback", err)
+        return out, err
+
+    def result(self, *args, **more):
+        return json.loads(self.run_it(*args, **more)[0])
+
+    def error(self, *args, code=1, **more):
+        return self.run_it(*args, code=code, **more)[1]
+
+    def file(self, name, raw):
+        path = os.path.join(self.folder, name)
+        with open(path, "wb") as handle:
+            handle.write(raw if isinstance(raw, bytes) else raw.encode("utf-8"))
+        return path
+
+    def read(self, path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def sent(self, path, index=-1):
+        return json.loads(self.gateway.posts(path)[index][3])
+
+
+class KeyTest(Case):
+    def test_missing_key_says_what_to_do(self):
+        os.unlink(self.save_key(KEY))
+        said = self.error("balance")
+        self.assertIn("outside the sandbox", said)
+        self.assertIn(f'"{SCRIPT}" login', said)
+        self.assertEqual(self.gateway.requests, [])
+
+    def test_environment_variable_wins(self):
+        self.save_key("another-key-1234")
+        self.assertEqual(self.result("balance", OPENGATEWAY_API_KEY=KEY)["balance"], 12.34)
+
+    def test_login_is_refused_without_a_terminal(self):
+        path = self.save_key(KEY)
+        os.unlink(path)
+        self.assertIn("own terminal", self.error("login", stdin=KEY.encode()))
+        self.assertFalse(os.path.exists(path))
+
+    @unittest.skipIf(os.name == "nt", "needs a Unix terminal")
+    def test_login_hides_checks_and_protects_the_key(self):
+        path = self.save_key(KEY)
+        os.unlink(path)
+        code, shown = self.type_in("login", "wrong-key-123456")
+        self.assertEqual(code, 1, shown)
+        self.assertFalse(os.path.exists(path))
+        code, shown = self.type_in("login", KEY)
+        self.assertEqual(code, 0, shown)
+        self.assertIn("The balance is $12.34", shown)
+        self.assertNotIn(KEY, shown)
+        self.assertEqual(self.read(path).decode().strip(), KEY)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(self.result("balance")["balance"], 12.34)
+
+    def type_in(self, command, words):
+        import pty
+
+        terminal, inner = pty.openpty()
+        process = subprocess.Popen(
+            [sys.executable, SCRIPT, command],
+            cwd=self.work,
+            env=self.environment(),
+            stdin=inner,
+            stdout=inner,
+            stderr=inner,
+            start_new_session=True,
+        )
+        os.close(inner)
+        shown = b""
+        while b"hidden" not in shown:
+            shown += os.read(terminal, 1024)
+        os.write(terminal, words.encode() + b"\n")
+        while True:
+            try:
+                more = os.read(terminal, 1024)
+            except OSError:  # How Linux reports the end of a terminal.
+                break
+            if not more:
+                break
+            shown += more
+        os.close(terminal)
+        return process.wait(), shown.decode()
+
+    def test_key_in_an_error_or_a_prompt_stays_here(self):
+        self.gateway.next("/credits", error(400, "odd", f"bad header Bearer {KEY}"))
+        self.assertIn("[API key]", self.error("balance"))
+        self.assertIn("key itself", self.error("chat", f"What is {KEY}?"))
+        self.assertEqual(self.gateway.posts("/chat/completions"), [])
+
+    def test_plain_http_is_refused(self):
+        said = self.error("balance", OPENGATEWAY_BASE_URL="http://example.com/v1")
+        self.assertIn("https://", said)
+
+
+class ChatTest(Case):
+    def test_answer_and_details_are_apart(self):
+        out, err = self.run_it("chat", "안녕 😀", "--system", "Be brief", "--effort", "low")
+        self.assertEqual(out.strip(), "You said: 안녕 😀")
+        details = json.loads(err)
+        self.assertEqual((details["cost_usd"], details["id"]), (0.0001, "chatcmpl-1"))
+        body = self.sent("/chat/completions")
+        self.assertEqual(body["model"], "openai/gpt-6-luna")
+        self.assertEqual(body["messages"][0], {"role": "system", "content": "Be brief"})
+        self.assertEqual(body["reasoning_effort"], "low")
+
+    def test_files_stdin_and_pictures(self):
+        notes = self.file("notes.md", "첫 줄\n둘째 줄")
+        windows = self.file("windows.txt", "윈도우".encode("utf-16"))
+        self.run_it("chat", "-", "--file", notes, "--file", windows, stdin="요약해줘".encode())
+        asked = self.sent("/chat/completions")["messages"][0]["content"]
+        expected = "요약해줘\n\n--- notes.md ---\n첫 줄\n둘째 줄\n\n--- windows.txt ---\n윈도우"
+        self.assertEqual(asked, expected)
+        self.run_it("chat", "What is this?", "--image", self.file("a.png", png()))
+        content = self.sent("/chat/completions")["messages"][0]["content"]
+        self.assertTrue(content[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_out_saves_instead_of_printing(self):
+        self.run_it("chat", "hello")
+        result = self.result("chat", "hello", "--out", "answer.txt")
+        self.assertEqual(result["saved_to"], [os.path.join(self.work, "answer.txt")])
+        self.assertEqual(self.read(result["saved_to"][0]), b"You said: hello")
+        self.assertIn("nothing was billed now", result["note"])
+        self.assertEqual(len(self.gateway.posts("/chat/completions")), 1)
+
+    def test_model_that_only_has_responses(self):
+        self.gateway.next("/chat/completions", error(400, "unsupported_endpoint"))
+        out, err = self.run_it("chat", "hi", "--model", "openai/gpt-6-sol", "--max-tokens", "50")
+        self.assertEqual(out.strip(), "Hello from responses")
+        self.assertEqual(json.loads(err)["estimated_cost_usd"], 0.000044)
+        self.assertEqual(self.sent("/responses")["max_output_tokens"], 50)
+
+    def test_web_search(self):
+        self.gateway.next("/responses", error(400, "", "Unknown tool type web_search_preview"))
+        out, err = self.run_it("chat", "news?", "--web")
+        details = json.loads(err)
+        self.assertEqual(details["sources"], ["https://example.com/news"])
+        self.assertIn("see: cost resp_1", details["note"])
+        self.assertEqual(self.sent("/responses", 0)["tools"], [{"type": "web_search_preview"}])
+        self.assertEqual(self.sent("/responses", 1)["tools"], [{"type": "web_search"}])
+        self.assertEqual(self.sent("/responses")["tool_choice"], "required")
+
+    def test_broken_stream_keeps_what_came_and_is_not_repeated(self):
+        events = [{"id": "chatcmpl-9", "choices": [{"delta": {"content": "Half an ans"}}]}]
+        self.gateway.next("/chat/completions", lambda http, _: http.stream(events, done=False))
+        said = self.error("chat", "hi", code=3)
+        self.assertIn("Half an ans", said)
+        self.assertIn("cost chatcmpl-9", said)
+        self.assertIn("may have been billed", self.error("chat", "hi", code=3))
+        self.assertEqual(len(self.gateway.posts("/chat/completions")), 1)
+        self.run_it("chat", "hi", "--again")
+        self.assertEqual(len(self.gateway.posts("/chat/completions")), 2)
+
+
+class MoneyTest(Case):
+    def test_only_a_request_that_was_turned_away_goes_out_again(self):
+        self.gateway.next(
+            "/decisions",
+            error(429, "concurrency_limit_exceeded", headers=[("Retry-After", "1")]),
+            error(529, "overloaded"),
+        )
+        self.run_it("decide", "text", "--ask", "Is it?")
+        self.assertEqual(len(self.gateway.posts("/decisions")), 3)
+        for status, code, exit_code in ((500, "", 3), (429, "budget_exceeded", 1), (400, "x", 1)):
+            self.gateway.next("/decisions", error(status, code))
+            before = len(self.gateway.posts("/decisions"))
+            self.error("decide", f"text {status}", "--ask", "Is it?", code=exit_code)
+            self.assertEqual(len(self.gateway.posts("/decisions")), before + 1)
+
+    def test_lost_answer_blocks_the_same_request(self):
+        self.gateway.next("/images/generations", hang_up)
+        self.assertIn("may already have been billed", self.error("image", "a cat", code=3))
+        self.assertIn("--again only if", self.error("image", "a cat", code=3))
+        self.assertEqual(len(self.gateway.posts("/images/generations")), 1)
+        self.result("image", "a dog")
+        self.result("image", "a cat", "--again")
+        self.assertEqual(len(self.gateway.posts("/images/generations")), 3)
+
+    def test_refused_request_can_be_repeated(self):
+        self.gateway.next("/images/generations", error(402, "insufficient_balance"))
+        self.assertIn("balance is used up", self.error("image", "a cat"))
+        self.assertIn("saved_to", self.result("image", "a cat"))
+
+    def test_killed_command_blocks_the_same_request(self):
+        answer = slow(3, lambda http, body: http.send(200, MP3, "audio/mpeg"))
+        self.gateway.next("/audio/speech", answer)
+        process = self.start("speak", "hello")
+        while not self.gateway.posts("/audio/speech"):
+            time.sleep(0.05)
+        self.assertIn("still running", self.error("speak", "hello", code=3))
+        process.kill()
+        process.communicate()
+        self.assertIn("less than a minute ago", self.error("speak", "hello", code=3))
+        self.assertEqual(len(self.gateway.posts("/audio/speech")), 1)
+
+    def test_same_request_gives_the_same_result(self):
+        first = self.result("image", "a cat")
+        again = self.result("image", "a cat")
+        self.assertEqual(first["saved_to"], again["saved_to"])
+        self.assertIn("nothing was billed now", again["note"])
+        self.assertNotIn("estimated_cost_usd", again)
+        elsewhere = self.result("image", "a cat", "--out", os.path.join(self.folder, "copy.png"))
+        self.assertEqual(self.read(elsewhere["saved_to"][0]), png())
+        self.assertEqual(len(self.gateway.posts("/images/generations")), 1)
+        os.unlink(first["saved_to"][0])
+        self.result("image", "a cat")
+        self.assertEqual(len(self.gateway.posts("/images/generations")), 2)
+
+    def test_dry_run_shows_the_price_and_sends_nothing(self):
+        picture = self.file("a.png", png())
+        for args, price in (
+            (("video", "waves", "--seconds", "10"), 0.8),
+            (("video", "waves", "--resolution", "480p", "--image", picture), 0.228),
+            (("speak", "가" * 1000), 0.01),
+            (("image", "a cat", "--n", "3"), 0.03),
+        ):
+            self.assertEqual(self.result(*args, "--dry-run")["estimated_cost_usd"], price)
+        self.assertIn("$0.1 in, $0.5 out", self.result("chat", "hi", "--dry-run")["price"])
+        os.unlink(self.save_key(KEY))
+        self.assertEqual(self.result("video", "waves", "--dry-run")["estimated_cost_usd"], 0.48)
+        self.assertEqual([r for r in self.gateway.requests if r[0] == "POST"], [])
+
+    def test_result_survives_a_missing_price(self):
+        self.gateway.next("/models", error(500, ""))
+        result = self.result("decide", "text", "--ask", "Is it?")
+        self.assertEqual(result["answers"]["q1"]["probability_of_yes"], 0.9)
+
+    def test_unreachable(self):
+        said = self.error("image", "a cat", OPENGATEWAY_BASE_URL="http://127.0.0.1:9/v1")
+        self.assertIn("Nothing was sent or billed", said)
+        self.assertIn("outside the sandbox", said)
+        self.result("image", "a cat")
+
+
+class MediaTest(Case):
+    def test_speak(self):
+        result = self.result("speak", "안녕하세요", "--out", "hi.wav")
+        self.assertEqual(result["saved_to"], [os.path.join(self.work, "hi.wav")])
+        self.assertEqual(self.read(result["saved_to"][0]), WAV)
+        self.assertEqual((result["voice"], result["estimated_cost_usd"]), ("sohee", 0.00005))
+        self.assertEqual(self.sent("/audio/speech")["response_format"], "wav")
+        script = self.file("script.txt", "Hello there")
+        self.assertTrue(self.result("speak", "--file", script)["saved_to"][0].endswith(".mp3"))
+        self.assertEqual(self.sent("/audio/speech")["voice"], "ryan")
+
+    def test_transcribe(self):
+        recording = self.file("회의.mp3", MP3)
+        out, err = self.run_it("transcribe", recording, "--language", "ko")
+        self.assertEqual(out.strip(), "안녕하세요")
+        self.assertIn("$0.002 per minute", json.loads(err)["price"])
+        body = self.gateway.posts("/audio/transcriptions")[0][3]
+        self.assertIn('filename="회의.mp3"'.encode(), body)
+        self.assertIn(MP3, body)
+
+    def test_images(self):
+        result = self.result("image", "a cat", "--n", "2", "--size", "portrait", "--out", "art/")
+        self.assertEqual(len(set(result["saved_to"])), 2)
+        self.assertEqual(result["estimated_cost_usd"], 0.02)
+        self.assertEqual(self.sent("/images/generations")["size"], "1024x1536")
+        source = self.file("cat.png", png())
+        edited = self.result("image", "make it blue", "--from", source, "--from", source)
+        self.assertEqual(self.read(edited["saved_to"][0]), png())
+        self.assertEqual(self.gateway.posts("/images/edits")[0][3].count(b'name="image"'), 2)
+
+    def test_image_by_address(self):
+        def by_url(http, body):
+            address = self.gateway.url.replace("/v1", "") + "/v1/files/video_1.mp4"
+            http.send(200, {"data": [{"url": address}, {"url": "http://10.0.0.1/x.png"}]})
+
+        self.gateway.next("/images/generations", by_url)
+        result = self.result("image", "a cat", "--n", "2")
+        self.assertEqual(self.read(result["saved_to"][0]), MP4)
+        self.assertIn("Only 1 of 2", result["note"])
+
+    def test_video_from_order_to_file(self):
+        order = self.result("video", "waves", "--seconds", "8", "--ratio", "9:16")
+        self.assertEqual((order["job_id"], order["estimated_cost_usd"]), ("video_1", 0.64))
+        self.assertIn("video-status video_1", order["next"])
+        self.assertEqual(self.sent("/videos")["size"], "756x1344")
+        repeated = self.result("video", "waves", "--seconds", "8", "--ratio", "9:16")
+        self.assertIn("nothing was billed now", repeated["note"])
+        self.assertEqual(len(self.gateway.posts("/videos")), 1)
+        waiting = self.result("video-status", "video_1", "--wait", "0")
+        self.assertEqual(waiting["status"], "in_progress")
+        done = self.result("video-status", "video_1", "--wait", "1")
+        self.assertEqual(self.read(done["saved_to"][0]), MP4)
+        asked = len(self.gateway.requests)
+        listed = self.result("video-status")["orders"][0]
+        self.assertEqual((listed["saved_to"], listed["prompt"]), (done["saved_to"], "waves"))
+        copied = self.result("video-status", "video_1", "--out", "copy.mp4")["saved_to"]
+        self.assertEqual(copied, [os.path.join(self.work, "copy.mp4")])
+        self.assertEqual(len(self.gateway.requests), asked)
+
+    def test_video_from_a_picture_or_another_computer(self):
+        self.result("video", "waves", "--image", self.file("a.png", png()))
+        self.assertIn(b'name="input_reference"', self.gateway.posts("/videos")[0][3])
+        shutil.rmtree(os.path.join(self.home, ".config", "opengateway", "requests"))
+        self.assertIn("saved_to", self.result("video-status", "video_1", "--wait", "1"))
+
+    def test_video_trouble(self):
+        self.gateway.next("/videos", hang_up)
+        self.error("video", "waves", code=3)
+        self.assertIn("--again", self.error("video", "waves", code=3))
+        self.result("video", "waves", "--again")
+        failed = {"id": "video_1", "status": "failed", "error": {"message": "unsafe"}}
+        self.gateway.next("/videos/video_1", error(502, ""), lambda http, _: http.send(200, failed))
+        self.assertIn("failed: unsafe", self.error("video-status", "video_1", "--wait", "1"))
+        self.result("video", "waves")  # A failed order may be repeated.
+        self.assertEqual(len(self.gateway.posts("/videos")), 3)
+        self.error("video", "waves", "--seconds", "16")
+
+    def test_broken_download_leaves_no_file(self):
+        self.gateway.video_polls_left = 0
+
+        def cut(http, body):
+            http.send_response(200)
+            http.send_header("Content-Length", "9999")
+            http.end_headers()
+            http.wfile.write(MP4[:100])
+            http.hang_up()
+
+        self.gateway.next("/files/video_1.mp4", cut)
+        result = self.result("video-status", "video_1")
+        self.assertEqual(self.read(result["saved_to"][0]), MP4)
+        self.assertEqual(len(os.listdir(self.work)), 1)
+
+
+class JudgeTest(Case):
+    def test_question_forms(self):
+        exact = {"spam": {"type": "noul", "instructions": "Spam?", "criteria": {"true": "ads"}}}
+        self.result(
+            "decide", '{"ticket": "refund me"}', "--questions",
+            self.file("q.json", json.dumps(exact)), "--ask", "Is it angry?", "--choose",
+            "Which team? | billing = payment trouble | sales", "--rate", "How urgent? | low | high",
+        )  # fmt: skip
+        body = self.sent("/decisions")
+        self.assertEqual(body["state"], {"ticket": "refund me"})
+        self.assertEqual(body["model"], "sionic-ai/decider-4b")
+        self.assertEqual(body["questions"], {
+            **exact,
+            "q2": {"type": "noul", "instructions": "Is it angry?"},
+            "q3": {"type": "choice", "instructions": "Which team?",
+                   "criteria": {"billing": "payment trouble", "sales": None}},
+            "q4": {"type": "score", "instructions": "How urgent?", "criteria": ["low", "high"]},
+        })  # fmt: skip
+        self.error("decide", "text")
+        self.error("decide", "text", "--choose", "Which? | one")
+
+    def test_pictures_change_the_model(self):
+        self.result("decide", "photo", "--ask", "A cat?", "--image", self.file("a.png", png()))
+        self.assertEqual(self.sent("/decisions")["model"], "sionic-ai/jev-omni")
+
+    def test_vectors_go_to_a_file(self):
+        result = self.result("embed", "one", "three")
+        self.assertEqual((result["count"], result["dimensions"]), (2, 2))
+        rows = json.loads(self.read(result["saved_to"][0]))["data"]
+        self.assertEqual(rows[1], {"text": "three", "embedding": [5.0, 1.0]})
+
+    def test_ranking(self):
+        texts = self.file("texts.txt", "a\n\nlonger text\n")
+        result = self.result("embed", "--file", texts, "--query", "a long query", "--top", "1")
+        self.assertEqual([row["text"] for row in result["ranking"]], ["longer text"])
+        self.assertNotIn("saved_to", result)
+        self.assertEqual(self.sent("/embeddings", 0)["extra"], {"input_type": "query"})
+
+    def test_later_batch_fails_without_paying_twice_for_the_first(self):
+        texts = self.file("many.json", json.dumps([f"text {i}" for i in range(200)]))
+        works = lambda http, body: self.gateway.answer(http, "/embeddings", body)  # noqa: E731
+        self.gateway.next("/embeddings", works, error(400, "bad"))
+        self.error("embed", "--file", texts)
+        self.assertEqual(self.result("embed", "--file", texts)["count"], 200)
+        sizes = [len(json.loads(post[3])["input"]) for post in self.gateway.posts("/embeddings")]
+        self.assertEqual(sizes, [128, 72, 72])
+
+
+class FileTest(Case):
+    def test_secrets_are_not_sent(self):
+        secret = self.file("id_rsa", "-----BEGIN OPENSSH PRIVATE KEY-----")
+        renamed = self.file("photo.png", "API_KEY=abc")
+        for args in (
+            ("chat", "look", "--file", secret),
+            ("chat", "look", "--file", self.file("notes.txt", "-----BEGIN PRIVATE KEY-----")),
+            ("chat", "look", "--file", self.file(".env.local", "A=1")),
+            ("speak", "--file", self.save_key(KEY)),
+            ("chat", "look", "--image", renamed),
+            ("image", "edit", "--from", renamed),
+            ("transcribe", renamed),
+            ("video", "go", "--image", renamed),
+            ("chat", "look", "--file", "https://example.com/a.txt"),
+        ):
+            self.error(*args)
+        self.assertEqual(self.gateway.requests, [])
+
+    def test_results_never_overwrite(self):
+        self.file("work/cat.png", b"mine")
+        result = self.result("image", "a cat", "--out", "cat.png")
+        self.assertEqual(result["saved_to"], [os.path.join(self.work, "cat-2.png")])
+        self.assertEqual(self.read(os.path.join(self.work, "cat.png")), b"mine")
+
+    def test_unsafe_places_cost_nothing(self):
+        system = r"C:\Windows\x.png" if os.name == "nt" else "/etc/x.png"
+        for place in (system, os.path.join(self.home, ".ssh", "x.png"), ".hidden.png"):
+            self.assertIn("Nothing was sent", self.error("image", "a cat", "--out", place))
+        self.assertIn("--out", self.error("image", "a cat", cwd=ROOT))
+        self.assertEqual(self.gateway.requests, [])
+
+    def test_records_are_private_and_expire(self):
+        self.run_it("chat", "secret question")
+        folder = os.path.join(self.home, ".config", "opengateway", "requests")
+        path = os.path.join(folder, os.listdir(folder)[0])
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
+        record = json.loads(self.read(path))
+        for hours, posts in ((0.9, 1), (1.1, 2)):
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({**record, "at": time.time() - hours * 3600}, handle)
+            self.run_it("chat", "secret question")
+            self.assertEqual(len(self.gateway.posts("/chat/completions")), posts)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({**record, "at": time.time() - 25 * 3600}, handle)
+        self.run_it("chat", "something else")
+        self.assertFalse(os.path.exists(path))
+
+
+class LookUpTest(Case):
+    def test_models(self):
+        out = self.run_it("models", "--for", "video")[0]
+        self.assertIn("minimax/MiniMax-H3 | $0.13 per second at 2K", out)
+        self.assertEqual(len(out.splitlines()), 1)
+        everything = self.run_it("models")[0]
+        self.assertIn("$0.010 per image (read 2026-12-26)", everything)
+        self.assertNotIn("old/retired", everything)
+        os.unlink(self.save_key(KEY))
+        self.assertIn("gpt-6-luna", self.run_it("models", "--search", "LUNA")[0])
+
+    def test_cost(self):
+        self.gateway.next("/generation", error(404, "generation_pending"))
+        self.assertEqual(self.result("cost", "chatcmpl-1")["total_cost"], 0.000123)
+
+
+class SkillFileTest(unittest.TestCase):
+    """The limits of agentskills.io/specification and Antigravity's skills page."""
+
+    def setUp(self):
+        with open(os.path.join(ROOT, "SKILL.md"), encoding="utf-8") as handle:
+            _, self.head, self.body = handle.read().split("---\n", 2)
+
+    def test_front_matter(self):
+        self.assertIn("name: opengateway\n", self.head)
+        described = re.search(r"description: >-\n((?:  .*\n)+)", self.head).group(1)
+        self.assertLessEqual(len(" ".join(described.split())), 1024)
+
+    def test_body_fits_and_names_real_commands(self):
+        self.assertLess(len(self.body.encode()), 24000)
+        helped = subprocess.run([sys.executable, SCRIPT, "--help"], capture_output=True, text=True)
+        commands = set(re.findall(r"^    ([a-z-]+)(?:  |$)", helped.stdout, re.MULTILINE))
+        self.assertEqual(len(commands), 12)
+        self.assertEqual([name for name in commands if f"`{name}" not in self.body], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
