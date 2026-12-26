@@ -162,7 +162,7 @@ class ChatTest(Case):
         out, err = self.run_it("chat", "안녕 😀", "--system", "Be brief", "--effort", "low")
         self.assertEqual(out.strip(), "You said: 안녕 😀")
         details = json.loads(err)
-        self.assertEqual((details["cost_usd"], details["id"]), (0.0001, "chatcmpl-1"))
+        self.assertEqual((details["cost_usd"], details["id"]), ("0.0001", "chatcmpl-1"))
         body = self.sent("/chat/completions")
         self.assertEqual(body["model"], "openai/gpt-6-luna")
         self.assertEqual(body["messages"][0], {"role": "system", "content": "Be brief"})
@@ -191,7 +191,7 @@ class ChatTest(Case):
         self.gateway.next("/chat/completions", error(400, "unsupported_endpoint"))
         out, err = self.run_it("chat", "hi", "--model", "openai/gpt-6-sol", "--max-tokens", "50")
         self.assertEqual(out.strip(), "Hello from responses")
-        self.assertEqual(json.loads(err)["estimated_cost_usd"], 0.000044)
+        self.assertEqual(json.loads(err)["estimated_cost_usd"], "0.000044")
         self.assertEqual(self.sent("/responses")["max_output_tokens"], 50)
 
     def test_web_search(self):
@@ -273,15 +273,15 @@ class MoneyTest(Case):
     def test_dry_run_shows_the_price_and_sends_nothing(self):
         picture = self.file("a.png", png())
         for args, price in (
-            (("video", "waves", "--seconds", "10"), 0.8),
-            (("video", "waves", "--resolution", "480p", "--image", picture), 0.228),
-            (("speak", "가" * 1000), 0.01),
-            (("image", "a cat", "--n", "3"), 0.03),
+            (("video", "waves", "--seconds", "10"), "0.8"),
+            (("video", "waves", "--resolution", "480p", "--image", picture), "0.228"),
+            (("speak", "가" * 1000), "0.01"),
+            (("image", "a cat", "--n", "3"), "0.03"),
         ):
             self.assertEqual(self.result(*args, "--dry-run")["estimated_cost_usd"], price)
         self.assertIn("$0.1 in, $0.5 out", self.result("chat", "hi", "--dry-run")["price"])
         os.unlink(self.save_key(KEY))
-        self.assertEqual(self.result("video", "waves", "--dry-run")["estimated_cost_usd"], 0.48)
+        self.assertEqual(self.result("video", "waves", "--dry-run")["estimated_cost_usd"], "0.48")
         self.assertEqual([r for r in self.gateway.requests if r[0] == "POST"], [])
 
     def test_result_survives_a_missing_price(self):
@@ -301,7 +301,7 @@ class MediaTest(Case):
         result = self.result("speak", "안녕하세요", "--out", "hi.wav")
         self.assertEqual(result["saved_to"], [os.path.join(self.work, "hi.wav")])
         self.assertEqual(self.read(result["saved_to"][0]), WAV)
-        self.assertEqual((result["voice"], result["estimated_cost_usd"]), ("sohee", 0.00005))
+        self.assertEqual((result["voice"], result["estimated_cost_usd"]), ("sohee", "0.00005"))
         self.assertEqual(self.sent("/audio/speech")["response_format"], "wav")
         script = self.file("script.txt", "Hello there")
         self.assertTrue(self.result("speak", "--file", script)["saved_to"][0].endswith(".mp3"))
@@ -319,7 +319,7 @@ class MediaTest(Case):
     def test_images(self):
         result = self.result("image", "a cat", "--n", "2", "--size", "portrait", "--out", "art/")
         self.assertEqual(len(set(result["saved_to"])), 2)
-        self.assertEqual(result["estimated_cost_usd"], 0.02)
+        self.assertEqual(result["estimated_cost_usd"], "0.02")
         self.assertEqual(self.sent("/images/generations")["size"], "1024x1536")
         source = self.file("cat.png", png())
         edited = self.result("image", "make it blue", "--from", source, "--from", source)
@@ -338,7 +338,7 @@ class MediaTest(Case):
 
     def test_video_from_order_to_file(self):
         order = self.result("video", "waves", "--seconds", "8", "--ratio", "9:16")
-        self.assertEqual((order["job_id"], order["estimated_cost_usd"]), ("video_1", 0.64))
+        self.assertEqual((order["job_id"], order["estimated_cost_usd"]), ("video_1", "0.64"))
         self.assertIn("video-status video_1", order["next"])
         self.assertEqual(self.sent("/videos")["size"], "756x1344")
         repeated = self.result("video", "waves", "--seconds", "8", "--ratio", "9:16")
@@ -365,6 +365,7 @@ class MediaTest(Case):
         self.gateway.next("/videos", hang_up)
         self.error("video", "waves", code=3)
         self.assertIn("--again", self.error("video", "waves", code=3))
+        self.assertIn("may have been billed", self.result("video-status")["orders"][0]["status"])
         self.result("video", "waves", "--again")
         failed = {"id": "video_1", "status": "failed", "error": {"message": "unsafe"}}
         self.gateway.next("/videos/video_1", error(502, ""), lambda http, _: http.send(200, failed))

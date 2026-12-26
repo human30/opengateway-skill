@@ -107,6 +107,11 @@ def dollars(value: float) -> str:
     return f"${value:.4f}".rstrip("0").rstrip(".") if value < 1 else f"${value:.2f}"
 
 
+def plain(value: float) -> str:
+    """A small amount without an exponent: 0.00002, not 2e-05."""
+    return f"{value:.8f}".rstrip("0").rstrip(".")
+
+
 def price_text(model: dict[str, Any]) -> str:
     """One line on what a catalog model costs."""
     model_id, pricing = str(model.get("id") or ""), model.get("pricing") or {}
@@ -121,7 +126,7 @@ def price_text(model: dict[str, Any]) -> str:
         return f"{text} per 1M tokens" + (f" ({discount}% off included)" if discount else "")
     if model_id in UNIT_PRICES:
         return f"{UNIT_PRICES[model_id][1]} (read {PRICES_READ})"
-    return f"not in the catalog; see https://opengateway.ai/models/{model_id}"
+    return f"unknown here; see https://opengateway.ai/models/{model_id}"
 
 
 def catalog(gateway: Gateway) -> list[dict[str, Any]]:
@@ -135,9 +140,9 @@ def cost(
     """The cost as OpenGateway reports it, else worked out, else the price."""
     usage = usage if isinstance(usage, dict) else {}
     if usage.get("cost") is not None:
-        return {"cost_usd": usage["cost"]}
+        return {"cost_usd": plain(number(usage["cost"]))}
     if model in UNIT_PRICES and units:
-        return {"estimated_cost_usd": round(UNIT_PRICES[model][0] * units, 6)}
+        return {"estimated_cost_usd": plain(UNIT_PRICES[model][0] * units)}
     entry: dict[str, Any] = {"id": model}
     if model not in UNIT_PRICES:
         try:
@@ -147,12 +152,12 @@ def cost(
     pricing = entry.get("pricing") or {}
     for name, rate in (pricing.get("video_per_second") or {}).items():
         if name.lower() == size.lower():
-            return {"estimated_cost_usd": round(number(rate) * units, 4)}
+            return {"estimated_cost_usd": plain(number(rate) * units)}
     tokens_in = number(usage.get("prompt_tokens", usage.get("input_tokens")))
     tokens_out = number(usage.get("completion_tokens", usage.get("output_tokens")))
     total = tokens_in * number(pricing.get("prompt"))
     total += tokens_out * number(pricing.get("completion"))
-    return {"estimated_cost_usd": round(total, 8)} if total else {"price": price_text(entry)}
+    return {"estimated_cost_usd": plain(total)} if total else {"price": price_text(entry)}
 
 
 def dry_run(args: argparse.Namespace, gateway: Gateway, model: str, **about: Any) -> bool:
@@ -518,7 +523,11 @@ def video(args: argparse.Namespace, gateway: Gateway) -> None:
 
 def video_status(args: argparse.Namespace, gateway: Gateway) -> None:
     known = [
-        dict(record.get("result") or {}, ordered=local.ago(record["at"]))
+        {
+            "status": "no answer yet; it may have been billed",
+            **(record.get("result") or {}),
+            "ordered": local.ago(record["at"]),
+        }
         for record in local.videos()
     ]
     if not args.job_id:

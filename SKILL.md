@@ -53,7 +53,7 @@ OpenGateway and the model's provider; the model sees nothing else of this conver
 ## Money
 
 - The user pays from their own balance. Before a video, and before more than about ten paid commands
-  in a row, run it once with `--dry-run`, tell the user the price and wait for their yes.
+  in a row, run the command with `--dry-run`, tell the user the price and wait for their yes.
 - **Exit code 3** means the request may already have been billed. Tell the user; don't repeat it.
 - The same request within an hour returns the earlier result for free. Add `--again` only when the
   user wants another version.
