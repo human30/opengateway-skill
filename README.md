@@ -2,6 +2,8 @@
 
 [OpenGateway](https://opengateway.ai/) 키 하나로 다른 모델에게 묻기, 음성 만들기와 받아쓰기, 이미지, 영상, 디시전, 임베딩, 잔액 조회까지 하는 에이전트 스킬이에요. Antigravity에 맞춰 만들었고, `SKILL.md`를 읽는 다른 에이전트에서도 돼요.
 
+> OpenGateway 소개: https://opengateway.ai/?ref=EY8ZB6QM — 이 링크는 추천(레퍼럴) 링크예요. 내 쉐어는 0%이고, 레퍼러가 100% 가져가는 코드예요.
+
 - `SKILL.md`와 Python 스크립트뿐이에요. 켜 두는 서버도, 더 설치하는 패키지도 없어요.
 - Python 3.9 이상이 필요해요.
 - OpenGateway의 공식 제품이 아니에요.
