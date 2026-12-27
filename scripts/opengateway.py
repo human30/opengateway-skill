@@ -39,7 +39,10 @@ LOGIN = f'{"python" if os.name == "nt" else "python3"} "{os.path.abspath(__file_
 MIB = 1024 * 1024
 MAX_IMAGE, MAX_IMAGES, MAX_AUDIO = 20 * MIB, 32 * MIB, 100 * MIB
 
-CHAT_MODEL = "openai/gpt-6-luna"
+CHAT_MODEL = "deepseek/deepseek-v4.1-flash-eco"
+# Who answers when the asked model is blocked, in this order. They come from other companies,
+# because what stops one company's models seldom stops the next one's.
+CHAT_FALLBACKS = ["openai/gpt-6-luna", "anthropic/claude-haiku-5-5"]
 TTS_MODEL = "sionic-ai/qwen3-tts-1.7b"
 STT_MODEL = "sionic-ai/qwen3-asr-1.7b"
 IMAGE_MODEL = "sionic-ai/flux-3-image-klein"
@@ -74,12 +77,8 @@ VIDEO_SIZES = {
     "3:4": {"480p": "480x640", "768p": "768x1024", "2K": "1440x1920"},
     "21:9": {"480p": "1120x480", "768p": "1792x768", "2K": "3360x1440"},
 }
-# (use /responses, search tool): what to try first and second, without and with --web. Some models
-# are only on /responses, and OpenGateway's pages name the search tool in two ways.
-CHAT_WAYS = {
-    False: ((False, ""), (True, "")),
-    True: ((True, "web_search_preview"), (True, "web_search")),
-}
+# OpenGateway's pages name the search tool in two ways.
+SEARCH_TOOLS = ["web_search", "web_search_preview"]
 VIDEO_DONE = ("completed", "succeeded")
 VIDEO_OVER = ("failed", "cancelled", "canceled", "expired")
 EMBED_BATCH = 128
@@ -130,8 +129,10 @@ def price_text(model: dict[str, Any]) -> str:
 
 
 def catalog(gateway: Gateway) -> list[dict[str, Any]]:
-    models = gateway.look_up("/models").get("data") or []
-    return [model for model in models if isinstance(model, dict) and model.get("id")]
+    if gateway.models is None:
+        found = gateway.look_up("/models").get("data") or []
+        gateway.models = [m for m in found if isinstance(m, dict) and m.get("id")]
+    return gateway.models
 
 
 def cost(
@@ -177,29 +178,118 @@ def chat(args: argparse.Namespace, gateway: Gateway) -> None:
     if not prompt:
         raise Stop("Give a prompt, or --file with a text file.")
     images, target = data_urls(args.image), Target(args.out, "chat") if args.out else None
-    if dry_run(args, gateway, args.model):
+    line, responses = line_up(args, gateway)
+    if args.dry_run:
+        spare = [{"model": model, **cost(gateway, model)} for model in line[1:]]
+        price = {"model": args.model, **cost(gateway, args.model)}
+        show({"dry_run": "Nothing was sent or billed.", **price, "if_blocked": spare})
         return
     options = (args.system, args.max_tokens, args.temperature, args.effort, args.json, args.web)
 
     def work() -> dict[str, Any]:
-        first, second = CHAT_WAYS[bool(args.web)]
-        try:
-            return read_chat(gateway.post(*chat_request(args, prompt, images, *first)))
-        except Refused as exc:
-            # These two refusals cost nothing, because no model has started.
-            wrong_tool = args.web and exc.status in (400, 422) and "web_search" in exc.message
-            if exc.error != "unsupported_endpoint" and not wrong_tool:
-                raise
-        return read_chat(gateway.post(*chat_request(args, prompt, images, *second)))
+        return ask(args, gateway, prompt, images, line, responses)
 
-    result, new = once("chat", [args.model, prompt, images, options], work, again=args.again)
+    # The list as it was asked for, so that a change in the catalog is no new request.
+    request = [args.model, wanted_fallbacks(args), prompt, images, options]
+    result, new = once("chat", request, work, again=args.again)
     usage = result.pop("usage", None)
     answer = result.pop("text")
     if new:
-        result.update(cost(gateway, args.model, usage=usage))
-        if args.web and "cost_usd" not in result:
-            result["note"] = f"Searches cost extra, about $0.01 each; see: cost {result.get('id')}"
+        notes, model = [result.get("note")], result["model"]
+        result.update(cost(gateway, model, usage=usage))
+        if result.get("instead_of"):
+            prices = [cost(gateway, name).get("price") for name in (model, args.model)]
+            notes.append(
+                f"{args.model} could not answer, so {model} did, at {prices[0]} instead of "
+                f"{prices[1]}. Tell the user."
+            )
+        if args.web and not result.get("searches") and not result.get("sources"):
+            notes.append("Nothing shows that the model searched the web; don't call this current.")
+        elif args.web and "cost_usd" not in result:
+            notes.append(f"Searches cost extra, about $0.01 each; see: cost {result.get('id')}")
+        if any(notes):
+            result["note"] = " ".join(filter(None, notes))
     give_text(answer or "(The model returned no text.)", target, "md", result)
+
+
+def wanted_fallbacks(args: argparse.Namespace) -> list[str]:
+    asked = args.fallback or CHAT_FALLBACKS
+    return [] if "none" in asked else [m for m in dict.fromkeys(asked) if m != args.model]
+
+
+def line_up(args: argparse.Namespace, gateway: Gateway) -> tuple[list[str], bool]:
+    """The asked model with those that may stand in for it, and whether they need /responses."""
+    spare = wanted_fallbacks(args)
+    try:
+        serves = {
+            model["id"]: set(model.get("endpoints") or [])
+            for model in catalog(gateway)
+            if str(model.get("status")).lower() != "retired"
+        }
+    except Stop:
+        return [args.model, *spare], bool(args.web)
+    # Asked for on the wrong endpoint, a model would be passed over though nothing blocks it.
+    own = serves.get(args.model, {"chat_completions"})
+    endpoint = "responses" if args.web or "chat_completions" not in own else "chat_completions"
+    unfit = [model for model in spare if endpoint not in serves.get(model, ())]
+    if unfit and args.fallback:
+        raise Stop(
+            f"{unfit[0]} can't stand in here: this key can't use it, or it isn't on /{endpoint} "
+            f"like {args.model}. Nothing was sent. Pick another from models --for chat."
+        )
+    return [args.model, *(m for m in spare if m not in unfit)], endpoint == "responses"
+
+
+def ask(
+    args: argparse.Namespace,
+    gateway: Gateway,
+    prompt: str,
+    images: list[str],
+    line: list[str],
+    responses: bool,
+) -> dict[str, Any]:
+    """The answer of the first model in ``line`` that isn't blocked.
+
+    Once a model was tried, OpenGateway itself goes on to the next one. What is sent again here
+    was refused before any model started, so nothing is paid twice.
+    """
+    tools = names = SEARCH_TOOLS if args.web else [""]
+    while True:
+        try:
+            body = chat_request(args, prompt, images, line, responses, tools[0])
+            result = read_chat(gateway.post(*body))
+            break
+        except Refused as exc:
+            no_search = bool(args.web and exc.status in (400, 422))
+            no_search = no_search and bool(re.search("tool|search", exc.message, re.IGNORECASE))
+            if exc.error == "unsupported_endpoint" and not responses:
+                responses = True
+            elif no_search and tools[1:]:
+                tools = tools[1:]
+            elif line[1:] and (no_search or is_blocked(exc, gateway, line[0])):
+                line, tools = line[1:], names
+            else:
+                raise
+    model = who_answered(str(result.get("model") or ""), line)
+    result["model"] = model or result.get("model") or line[0]
+    if model and model != args.model:
+        result["instead_of"] = args.model
+    return result
+
+
+def is_blocked(exc: Refused, gateway: Gateway, model: str) -> bool:
+    """Whether ``model`` was refused before it started, for a reason that another may not have."""
+    if exc.error == "model_not_found":  # A mistyped --model has to stay an error.
+        return model == CHAT_MODEL or model in [m["id"] for m in gateway.models or []]
+    if exc.error in ("model_access_denied", "unsupported_endpoint", "concurrency_limit_exceeded"):
+        return True
+    return exc.status == 529
+
+
+def who_answered(said: str, line: list[str]) -> str:
+    """The model in ``line`` that an answer names, with or without its maker and its date."""
+    name = re.sub(r"-20\d\d-?\d\d-?\d\d$", "", said.split("/")[-1])
+    return next((model for model in line if name == model.split("/")[-1]), "")
 
 
 def give_text(words: str, target: Optional[Target], ext: str, details: dict[str, Any]) -> None:
@@ -223,9 +313,16 @@ def data_urls(paths: list[str]) -> list[str]:
 
 
 def chat_request(
-    args: argparse.Namespace, prompt: str, images: list[str], responses: bool, search: str
+    args: argparse.Namespace,
+    prompt: str,
+    images: list[str],
+    line: list[str],
+    responses: bool,
+    search: str,
 ) -> tuple[str, dict[str, Any]]:
-    body: dict[str, Any] = {"model": args.model, "stream": True}
+    body: dict[str, Any] = {"model": line[0], "stream": True}
+    if line[1:]:
+        body["extra"] = {"fallbacks": line[1:]}
     if args.temperature is not None:
         body["temperature"] = args.temperature
     if responses:
@@ -326,8 +423,9 @@ def read_response_event(
     if facts["finish"] == "incomplete":
         facts["finish"] = (response.get("incomplete_details") or {}).get("reason") or "incomplete"
     texts, sources = [], []
-    for item in response.get("output") or []:
-        for part in (item.get("content") or []) if isinstance(item, dict) else []:
+    output = [item for item in response.get("output") or [] if isinstance(item, dict)]
+    for item in output:
+        for part in item.get("content") or []:
             if isinstance(part, dict) and part.get("type") == "output_text":
                 texts.append(str(part.get("text") or ""))
                 sources += [note.get("url") for note in part.get("annotations") or []]
@@ -335,6 +433,9 @@ def read_response_event(
         said += texts
     if any(sources):
         facts["sources"] = list(dict.fromkeys(filter(None, sources)))
+    searches = [item for item in output if item.get("type") == "web_search_call"]
+    if searches:
+        facts["searches"] = len(searches)
     return True
 
 
@@ -817,6 +918,13 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--file", **several, help="add a text file; repeatable")
     c.add_argument("--image", **several, help="show a picture; repeatable")
     c.add_argument("--web", action="store_true", help="search the web, about $0.01 a search")
+    c.add_argument(
+        "--fallback",
+        action="append",
+        metavar="ID",
+        help="a model that answers if the asked one is blocked; repeatable, tried in this order; "
+        f'"none" for nobody; default {", then ".join(CHAT_FALLBACKS)}',
+    )
     c.add_argument("--system", help="standing instructions")
     c.add_argument("--effort", help="reasoning effort: none, minimal, low, medium, high, xhigh")
     c.add_argument("--max-tokens", type=int)
