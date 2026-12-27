@@ -36,6 +36,12 @@ python3 SKILL_DIR/scripts/opengateway.py COMMAND --help
 decide "TEXT" --ask "Is it spam?" --choose "Which team? | billing | sales" --rate "How urgent? | low | high"
 ```
 
+`chat` asks DeepSeek V4.1 Eco unless you pass `--model`. If the asked model is blocked or down,
+another one answers: GPT-6 Luna, or else Claude Haiku 5.5. Both cost three to four times what Eco
+does. When the details beside an answer hold `instead_of`, tell the user which model answered. Use
+`--fallback ID` for another stand-in, and `--fallback none` when only that very model will do, as
+in a comparison.
+
 Read `COMMAND --help` for the other options, not the source code. Everything you pass goes to
 OpenGateway and the model's provider; the model sees nothing else of this conversation.
 

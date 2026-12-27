@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 
-from fake_gateway import KEY, MP3, MP4, WAV, Gateway, error, hang_up, png, slow
+from fake_gateway import ECO, HAIKU, KEY, LUNA, MP3, MP4, WAV, Gateway, error, hang_up, png, slow
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "opengateway.py")
@@ -163,8 +163,11 @@ class ChatTest(Case):
         self.assertEqual(out.strip(), "You said: 안녕 😀")
         details = json.loads(err)
         self.assertEqual((details["cost_usd"], details["id"]), ("0.0001", "chatcmpl-1"))
+        self.assertEqual(details["model"], ECO)
+        self.assertNotIn("instead_of", details)
+        self.assertNotIn("note", details)
         body = self.sent("/chat/completions")
-        self.assertEqual(body["model"], "openai/gpt-6-luna")
+        self.assertEqual((body["model"], body["extra"]), (ECO, {"fallbacks": [LUNA, HAIKU]}))
         self.assertEqual(body["messages"][0], {"role": "system", "content": "Be brief"})
         self.assertEqual(body["reasoning_effort"], "low")
 
@@ -188,21 +191,38 @@ class ChatTest(Case):
         self.assertEqual(len(self.gateway.posts("/chat/completions")), 1)
 
     def test_model_that_only_has_responses(self):
-        self.gateway.next("/chat/completions", error(400, "unsupported_endpoint"))
+        # On chat completions OpenGateway would pass over it and let a stand-in answer.
         out, err = self.run_it("chat", "hi", "--model", "openai/gpt-6-sol", "--max-tokens", "50")
         self.assertEqual(out.strip(), "Hello from responses")
-        self.assertEqual(json.loads(err)["estimated_cost_usd"], "0.000044")
+        details = json.loads(err)
+        self.assertEqual(details["model"], "openai/gpt-6-sol")
+        self.assertEqual(details["estimated_cost_usd"], "0.000044")
         self.assertEqual(self.sent("/responses")["max_output_tokens"], 50)
+        self.assertEqual(self.gateway.posts("/chat/completions"), [])
+        self.gateway.next("/models", error(500, ""))
+        self.run_it("chat", "ho", "--model", "openai/gpt-6-sol", "--fallback", "none")
+        self.assertEqual(len(self.gateway.posts("/responses")), 2)
 
     def test_web_search(self):
-        self.gateway.next("/responses", error(400, "", "Unknown tool type web_search_preview"))
+        self.gateway.next("/responses", error(400, "", "Unknown tool type web_search"))
         out, err = self.run_it("chat", "news?", "--web")
         details = json.loads(err)
+        self.assertEqual((details["model"], details["searches"]), (ECO, 1))
         self.assertEqual(details["sources"], ["https://example.com/news"])
         self.assertIn("see: cost resp_1", details["note"])
-        self.assertEqual(self.sent("/responses", 0)["tools"], [{"type": "web_search_preview"}])
-        self.assertEqual(self.sent("/responses", 1)["tools"], [{"type": "web_search"}])
+        self.assertEqual(self.sent("/responses", 0)["tools"], [{"type": "web_search"}])
+        self.assertEqual(self.sent("/responses", 1)["tools"], [{"type": "web_search_preview"}])
         self.assertEqual(self.sent("/responses")["tool_choice"], "required")
+
+    def test_answer_without_a_search_is_marked(self):
+        done = {"id": "resp_2", "model": ECO, "status": "completed", "output": []}
+        events = [
+            {"type": "response.output_text.delta", "delta": "I guess"},
+            {"type": "response.completed", "response": done},
+        ]
+        self.gateway.next("/responses", lambda http, _: http.stream(events, done=False))
+        note = json.loads(self.run_it("chat", "news?", "--web")[1])["note"]
+        self.assertIn("Nothing shows that the model searched", note)
 
     def test_broken_stream_keeps_what_came_and_is_not_repeated(self):
         events = [{"id": "chatcmpl-9", "choices": [{"delta": {"content": "Half an ans"}}]}]
@@ -214,6 +234,93 @@ class ChatTest(Case):
         self.assertEqual(len(self.gateway.posts("/chat/completions")), 1)
         self.run_it("chat", "hi", "--again")
         self.assertEqual(len(self.gateway.posts("/chat/completions")), 2)
+
+
+class FallbackTest(Case):
+    def details(self, *args):
+        return json.loads(self.run_it("chat", "hi", *args)[1])
+
+    def lines(self, path="/chat/completions"):
+        """Who was asked, in which order, request by request."""
+        bodies = [json.loads(request[3]) for request in self.gateway.posts(path)]
+        return [[b["model"], *(b.get("extra") or {}).get("fallbacks", [])] for b in bodies]
+
+    def test_the_next_model_answers_and_is_named(self):
+        self.gateway.blocked[ECO] = (429, "")
+        details = self.details()
+        self.assertEqual((details["model"], details["instead_of"]), (LUNA, ECO))
+        self.assertIn(f"{ECO} could not answer, so {LUNA} did, at $0.1 in, $0.5", details["note"])
+        self.assertIn("instead of $0.03 in, $0.12 out", details["note"])
+        self.assertEqual(self.lines(), [[ECO, LUNA, HAIKU]])
+        again = self.details()  # The same request gives the same answer, still with its name.
+        self.assertEqual((again["model"], again["instead_of"]), (LUNA, ECO))
+        self.gateway.blocked[LUNA] = (503, "service_unavailable")
+        self.assertEqual(self.details("--again")["model"], HAIKU)
+
+    def test_the_price_is_that_of_the_model_that_answered(self):
+        self.gateway.blocked[ECO] = (429, "")
+        details = self.details("--web")
+        self.assertEqual((details["model"], details["estimated_cost_usd"]), (LUNA, "0.0000022"))
+        self.assertIn("could not answer", details["note"])
+        self.assertIn("Searches cost extra", details["note"])
+
+    def test_a_name_without_maker_or_with_a_date_is_understood(self):
+        for number, (said, model) in enumerate(
+            (("gpt-6-luna-2026-10-01", LUNA), ("deepseek-v4.1-flash-eco", ECO), ("else", "else"))
+        ):
+            events = [{"model": said, "choices": [{"delta": {}, "finish_reason": "stop"}]}]
+            self.gateway.next("/chat/completions", lambda http, _, e=events: http.stream(e))
+            details = json.loads(self.run_it("chat", f"hi {number}")[1])
+            self.assertEqual(details["model"], model)
+            self.assertEqual(details.get("instead_of"), ECO if model == LUNA else None)
+
+    def test_all_blocked(self):
+        self.gateway.blocked = {ECO: (429, ""), LUNA: (429, ""), HAIKU: (402, "")}
+        self.assertIn("HTTP 402", self.error("chat", "hi"))
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_switched_off_or_chosen(self):
+        self.gateway.blocked[ECO] = (429, "")
+        self.assertIn("HTTP 429", self.error("chat", "hi", "--fallback", "none"))
+        self.assertEqual(self.lines(), [[ECO]])
+        self.assertEqual(self.details("--fallback", HAIKU, "--fallback", LUNA)["model"], HAIKU)
+        self.assertEqual(self.lines()[-1], [ECO, HAIKU, LUNA])
+        self.details("--model", LUNA)
+        self.assertEqual(self.lines()[-1], [LUNA, HAIKU])
+
+    def test_a_chosen_stand_in_that_cannot_help_is_an_error(self):
+        for model in ("openai/gpt-6-lunar", "openai/gpt-6-sol", "old/retired"):
+            self.assertIn(f"{model} can't stand in", self.error("chat", "hi", "--fallback", model))
+        self.assertEqual(self.lines(), [])
+
+    def test_refusals_before_the_start_go_on_by_themselves(self):
+        denied = error(401, "model_access_denied")
+        for number, refusal in enumerate((denied, error(400, "model_not_found"))):
+            self.gateway.next("/chat/completions", refusal)
+            details = json.loads(self.run_it("chat", f"hi {number}")[1])
+            self.assertEqual((details["model"], details["instead_of"]), (LUNA, ECO))
+            self.assertEqual(self.lines()[-2:], [[ECO, LUNA, HAIKU], [LUNA, HAIKU]])
+        busy = error(429, "concurrency_limit_exceeded")
+        self.gateway.next("/chat/completions", busy, busy, busy)
+        self.assertEqual(self.details()["model"], LUNA)
+
+    def test_a_model_that_cannot_search_is_passed_over(self):
+        refusal = error(400, "", "This model does not support the web_search tool")
+        self.gateway.next("/responses", refusal, refusal)
+        details = self.details("--web")
+        self.assertEqual((details["model"], details["instead_of"]), (LUNA, ECO))
+        self.assertEqual(self.lines("/responses")[-1], [LUNA, HAIKU])
+        self.assertEqual(self.sent("/responses")["tools"], [{"type": "web_search"}])
+
+    def test_what_must_not_move_on(self):
+        self.assertIn("exact ID", self.error("chat", "hi", "--model", "openai/gpt-6-lunar"))
+        self.gateway.next("/chat/completions", error(400, "content_filter", "Blocked content"))
+        self.assertIn("Blocked content", self.error("chat", "hi"))
+        self.gateway.next("/chat/completions", error(500, ""))
+        self.assertIn("may already have been billed", self.error("chat", "ho", code=3))
+        self.gateway.next("/chat/completions", hang_up)
+        self.error("chat", "hu", code=3)
+        self.assertEqual(len(self.lines()), 4)
 
 
 class MoneyTest(Case):
@@ -279,7 +386,10 @@ class MoneyTest(Case):
             (("image", "a cat", "--n", "3"), "0.03"),
         ):
             self.assertEqual(self.result(*args, "--dry-run")["estimated_cost_usd"], price)
-        self.assertIn("$0.1 in, $0.5 out", self.result("chat", "hi", "--dry-run")["price"])
+        shown = self.result("chat", "hi", "--dry-run")
+        self.assertIn("$0.03 in, $0.12 out", shown["price"])
+        self.assertEqual([spare["model"] for spare in shown["if_blocked"]], [LUNA, HAIKU])
+        self.assertIn("$0.1 in, $0.5 out", shown["if_blocked"][0]["price"])
         os.unlink(self.save_key(KEY))
         self.assertEqual(self.result("video", "waves", "--dry-run")["estimated_cost_usd"], "0.48")
         self.assertEqual([r for r in self.gateway.requests if r[0] == "POST"], [])
