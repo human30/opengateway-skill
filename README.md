@@ -1,71 +1,73 @@
-# OpenGateway 스킬
+**English** | [한국어](README.ko.md)
 
-[OpenGateway](https://opengateway.ai/) 키 하나로 다른 모델에게 묻기, 음성 만들기와 받아쓰기, 이미지, 영상, 디시전, 임베딩, 잔액 조회까지 하는 에이전트 스킬이에요. Antigravity에 맞춰 만들었고, `SKILL.md`를 읽는 다른 에이전트에서도 돼요.
+# OpenGateway Skill
 
-> OpenGateway 소개: https://opengateway.ai/?ref=EY8ZB6QM — 이 링크는 추천(레퍼럴) 링크예요. 내 쉐어는 0%이고, 레퍼러가 100% 가져가는 코드예요.
+An agent skill that, with a single [OpenGateway](https://opengateway.ai/) key, lets you ask other models, create speech and transcribe audio, and handle images, videos, decisions, embeddings, and balance checks. It was built for Antigravity, and it also works with other agents that read `SKILL.md`.
 
-- `SKILL.md`와 Python 스크립트뿐이에요. 켜 두는 서버도, 더 설치하는 패키지도 없어요.
-- Python 3.9 이상이 필요해요.
-- OpenGateway의 공식 제품이 아니에요.
+> OpenGateway referral: https://opengateway.ai/?ref=EY8ZB6QM — This is a referral link. My share is 0%, and the referrer takes 100%.
 
-## Antigravity에 설치하기
+- It is just `SKILL.md` and Python scripts. There is no server to keep running and no extra packages to install.
+- Python 3.9 or later is required.
+- This is not an official OpenGateway product.
 
-아래 명령은 Mac의 터미널과 Windows의 PowerShell에서 같아요. Windows에서는 `python3`를 `python`으로 바꿔요.
+## Installing in Antigravity
 
-1. 스킬 폴더에 내려받아요.
+The commands below are the same in Terminal on Mac and PowerShell on Windows. On Windows, replace `python3` with `python`.
+
+1. Download it into your skills folder.
 
    ```bash
    git clone https://github.com/human30/opengateway-skill "$HOME/.gemini/config/skills/opengateway"
    ```
 
-2. API 키를 한 번 넣어요. 치는 동안 화면에 보이지 않고, 맞는 키인지 확인한 다음 내 컴퓨터의 `~/.config/opengateway/key`에 저장해요.
+2. Enter your API key once. It will not be shown on screen while you type, and after verifying that the key is valid, it is saved to `~/.config/opengateway/key` on your computer.
 
    ```bash
    python3 "$HOME/.gemini/config/skills/opengateway/scripts/opengateway.py" login
    ```
 
-3. 새 대화에서 "OpenGateway 잔액 알려줘"라고 해보세요. 무료 조회예요. 샌드박스 밖에서 실행해도 되는지 물으면 허용해 주세요.
+3. In a new conversation, try saying "Tell me my OpenGateway balance." It is a free lookup. If you are asked whether it may run outside the sandbox, please allow it.
 
-업데이트는 `git -C "$HOME/.gemini/config/skills/opengateway" pull`이에요. 키를 바꿀 때는 2번을 다시 하고, 지울 때는 `~/.config/opengateway` 폴더를 지우면 돼요.
+To update, run `git -C "$HOME/.gemini/config/skills/opengateway" pull`. To change your key, repeat step 2, and to delete it, delete the `~/.config/opengateway` folder.
 
-**opengateway-mcp를 이미 설치했다면** 둘이 섞이지 않게 먼저 꺼요. `agy plugin uninstall opengateway`를 실행하거나, Antigravity의 **Plugins > Installed**에서 OpenGateway 옆 **⋮**를 눌러 끄면 돼요.
+**If you already installed opengateway-mcp,** turn it off first so the two do not get mixed up. Run `agy plugin uninstall opengateway`, or in Antigravity go to **Plugins > Installed** and press **⋮** next to OpenGateway to turn it off.
 
-## 할 수 있는 일
+## What it can do
 
-모든 비용은 내 OpenGateway 잔액에서 나가요. 가격은 2026-12-26에 OpenGateway의 모델 페이지에서 본 값이라 바뀔 수 있어요.
+All costs come out of your OpenGateway balance. Prices are the values seen on OpenGateway's model pages on 2026-12-26, so they may change.
 
-| 하고 싶은 일 | 명령 | 비용 |
+| What you want to do | Command | Cost |
 | --- | --- | --- |
-| 다른 모델에게 묻기 (파일, 이미지, 웹 검색도) | `chat` | 토큰당. 기본 모델 `openai/gpt-6-luna`는 100만 토큰에 입력 $0.10, 출력 $0.50. 웹 검색은 한 번에 약 $0.01 |
-| 글을 음성으로 | `speak` | 100만 자에 $10 |
-| 녹음을 글로 | `transcribe` | 1분에 $0.002 |
-| 이미지 만들기, 고치기 | `image` | 기본 모델은 장당 $0.010 |
-| 영상 만들기 (4~15초) | `video`, `video-status` | 1초에 480p $0.038, 768p $0.08, 2K $0.13 |
-| 디시전 (예/아니요 확률, 고르기, 점수) | `decide` | 토큰당, 아주 쌈 |
-| 임베딩, 질문에 맞는 글 순위 | `embed` | 토큰당 |
-| 잔액, 모델과 가격, 답변 하나의 실제 비용 | `balance`, `models`, `cost` | 무료 |
+| Ask another model (including files, images, and web search) | `chat` | Per token. The default model `openai/gpt-6-luna` costs $0.10 input and $0.50 output per 1 million tokens. Web search costs about $0.01 per search |
+| Turn text into speech | `speak` | $10 per 1 million characters |
+| Turn a recording into text | `transcribe` | $0.002 per minute |
+| Create and edit images | `image` | The default model costs $0.010 per image |
+| Create videos (4–15 seconds) | `video`, `video-status` | Per second: 480p $0.038, 768p $0.08, 2K $0.13 |
+| Decisions (yes/no probabilities, choosing, scoring) | `decide` | Per token, very cheap |
+| Embeddings, ranking passages by relevance to a question | `embed` | Per token |
+| Balance, models and prices, the actual cost of a single response | `balance`, `models`, `cost` | Free |
 
-에이전트에게 말로 시키면 되고, 터미널에서 직접 써도 돼요. 옵션은 `opengateway.py 명령 --help`에 있어요.
+You can ask the agent in natural language, or use it directly in the terminal. Options are listed under `opengateway.py <command> --help`.
 
-**라이브(실시간 음성 대화)는 안 돼요.** OpenGateway에 실시간 모델이 없어요.
+**Live (real-time voice conversation) is not supported.** OpenGateway has no real-time model.
 
-이미지와 웹 검색은 Antigravity에도 있어서, "OpenGateway로"라고 말할 때만 이 스킬을 쓰게 해 뒀어요.
+Antigravity already has image generation and web search, so this skill is set up to be used only when you say "with OpenGateway."
 
-## 돈과 파일을 지키는 방법
+## How it protects your money and files
 
-- **두 번 결제하지 않아요.** 돈이 드는 요청은 자동으로 다시 보내지 않아요. OpenGateway가 "시작하기 전에 거절했다"고 답한 경우만 다시 보내요.
-- **같은 요청은 한 시간 동안 기억해요.** 다시 부르면 새로 결제하지 않고 아까 결과를 줘요. 답을 못 받고 끊긴 요청은 결제됐을 수 있다고 알리고 멈춰요. 정말 새로 만들 때만 `--again`을 붙여요. 영상은 하루 동안 기억해요.
-- **가격을 먼저 볼 수 있어요.** `--dry-run`을 붙이면 보내지 않고 가격만 보여줘요. 영상은 에이전트가 먼저 가격을 말하고 물어보게 해 뒀어요.
-- **영상은 주문과 받기를 나눴어요.** 작업 번호가 남아서 나중에 받아도 돼요.
-- **비밀 파일은 안 보내요.** 이미지와 오디오는 내용을 보고 확인하고, `.env`나 키 파일은 거절해요.
-- **있던 파일은 덮어쓰지 않아요.** 시스템 폴더와 `.ssh` 같은 폴더에도 저장하지 않아요.
-- **키는 OpenGateway에만 보내요.** 나만 읽을 수 있는 파일에 있고, Antigravity의 터미널 샌드박스는 이 폴더를 못 봐요. 다만 샌드박스 밖에서 실행을 허용한 명령은 읽을 수 있으니, 키에 사용 한도를 걸어 두면 더 안전해요.
+- **It does not pay twice.** Paid requests are not retried automatically. They are retried only when OpenGateway replies that it rejected the request before starting.
+- **It remembers the same request for one hour.** If you call it again, it returns the earlier result instead of charging you again. If a request was cut off without a response, it warns that you may have been charged and stops. Add `--again` only when you really want to create a new one. Videos are remembered for one day.
+- **You can see the price first.** Add `--dry-run` to see only the price without sending the request. For videos, the agent is set up to state the price and ask first.
+- **Video ordering and retrieval are separate.** The job ID is kept, so you can retrieve it later.
+- **It does not send secret files.** Images and audio are checked by their contents, and `.env` and key files are rejected.
+- **It does not overwrite existing files.** It also does not save into system folders or folders such as `.ssh`.
+- **The key is sent only to OpenGateway.** It lives in a file only you can read, and Antigravity's terminal sandbox cannot see this folder. However, commands you allow to run outside the sandbox can read it, so setting a usage limit on the key is safer.
 
-최근 요청의 답도 `~/.config/opengateway/requests`에 하루 동안 남아요. 영상 주문은 30일 동안 남아요.
+Responses to recent requests also remain in `~/.config/opengateway/requests` for one day. Video orders remain for 30 days.
 
-## 매번 묻지 않게 하기
+## Avoiding repeated prompts
 
-Antigravity는 기본 설정에서 샌드박스 밖 명령마다 물어봐요. 돈이 드는 명령은 그대로 두고, 무료 조회만 허용 목록에 넣는 걸 추천해요. `/Users/나`는 내 홈 폴더로 바꿔요.
+By default, Antigravity asks about every command outside the sandbox. We recommend leaving paid commands as they are and allowlisting only the free lookups. Replace `/Users/나` with your home folder.
 
 ```text
 command(python3 /Users/나/.gemini/config/skills/opengateway/scripts/opengateway.py balance)
@@ -73,18 +75,18 @@ command(python3 /Users/나/.gemini/config/skills/opengateway/scripts/opengateway
 command(python3 /Users/나/.gemini/config/skills/opengateway/scripts/opengateway.py video-status)
 ```
 
-## 다른 에이전트에서 쓰기
+## Using it with other agents
 
-그 에이전트의 스킬 폴더에 `opengateway`라는 이름으로 내려받으면 돼요. 키는 같이 써요. 키 파일 대신 환경 변수 `OPENGATEWAY_API_KEY`를 줘도 돼요.
+Download it into that agent's skills folder under the name `opengateway`. The key is shared. Instead of the key file, you can also provide the `OPENGATEWAY_API_KEY` environment variable.
 
-## 코드
+## Code
 
-`opengateway.py`에 명령이, `og_http.py`에 통신이, `og_local.py`에 키와 파일과 요청 기록이 있어요.
+Commands are in `opengateway.py`, networking is in `og_http.py`, and the key, files, and request records are in `og_local.py`.
 
 ```bash
 python3 -m unittest discover -s tests
 ```
 
-테스트는 가짜 서버만 써서 돈이 들지 않아요.
+The tests use only a fake server, so they cost nothing.
 
 MIT License.
