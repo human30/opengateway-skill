@@ -336,6 +336,7 @@ class CompareTest(Case):
     def test_answers_come_under_each_other(self):
         self.gateway.blocked[LUNA] = (503, "service_unavailable")
         out, err = self.ask(models=[ECO, LUNA, SOL])
+        out = out.replace("\r\n", "\n")  # Windows.
         self.assertIn(f"## {ECO}\n\nYou said: hi\n\n## {LUNA}\n\n(No answer. ", out)
         self.assertTrue(out.strip().endswith(f"## {SOL}\n\nHello from responses"), out)
         details = json.loads(err)
