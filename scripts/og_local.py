@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import tempfile
 import time
 from collections.abc import Iterator
@@ -380,6 +381,61 @@ def _unanswered(then: float) -> Stop:
         "and send it once more with --again only if they want that.",
         MAYBE_BILLED,
     )
+
+
+# --- chats that can be carried on --------------------------------------------------------
+
+KEPT_HOURS = 24
+
+
+def _talk(talk_id: str) -> str:
+    return os.path.join(home(), "conversations", f"{talk_id}.json")
+
+
+def read_talk(talk_id: str) -> list[dict[str, Any]]:
+    """The turns up to ``talk_id``, oldest first.
+
+    Every answer is a record of its own that names the one before it. A record never changes: the
+    earlier turns go out again exactly as before, which is what the models' caches need, a repeated
+    command stays the same request, and two questions after one answer don't mix.
+    """
+    _forget_old_talks()
+    turns: list[dict[str, Any]] = []
+    after = talk_id
+    while after or not turns:
+        try:
+            if not re.fullmatch(r"[0-9a-f]{16}", after):
+                raise ValueError(after)
+            with open(_talk(after), encoding="utf-8") as handle:
+                turns.insert(0, json.load(handle))
+            os.utime(_talk(after))  # All of them live as long as the newest.
+        except (OSError, ValueError):
+            raise Stop(
+                f"This computer has no conversation {talk_id!r}. They are kept for {KEPT_HOURS} "
+                "hours after the last answer. Nothing was sent. Leave --continue out and put what "
+                "was said before into the prompt."
+            ) from None
+        after = turns[0]["after"]
+    return turns
+
+
+def keep_talk(after: str, turn: dict[str, Any]) -> str:
+    """Keep a turn, readable by this user only, and return the ID to carry on from."""
+    _forget_old_talks()
+    talk_id = secrets.token_hex(8)
+    _write_private(_talk(talk_id), json.dumps(dict(turn, after=after), ensure_ascii=False))
+    return talk_id
+
+
+def _forget_old_talks() -> None:
+    folder = os.path.dirname(_talk(""))
+    try:
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if time.time() - os.stat(path).st_mtime > KEPT_HOURS * _HOUR:
+                _forget(path)
+    except OSError:
+        pass  # No folder yet, or another command was faster.
 
 
 def videos() -> list[dict[str, Any]]:

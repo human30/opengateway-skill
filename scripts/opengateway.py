@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shutil
+import threading
 import time
 import traceback
 from typing import Any, Optional
@@ -59,6 +60,9 @@ UNIT_PRICES = {
     IMAGE_MODEL: (0.010, "$0.010 per image"),
     "sionic-ai/sensenova-u1.6": (0.030, "$0.030 per image"),
 }
+# A web search is billed on top of the tokens. The catalog leaves this out as well.
+SEARCH_PRICES_READ = "2026-12-29"
+SEARCH_PRICES = {CHAT_MODEL: "$0.007", "openai/gpt-6-luna": "$0.010"}
 JOBS = {
     "chat": {"chat_completions", "responses"},
     "speak": {"audio_speech"},
@@ -154,11 +158,36 @@ def cost(
     for name, rate in (pricing.get("video_per_second") or {}).items():
         if name.lower() == size.lower():
             return {"estimated_cost_usd": plain(number(rate) * units)}
-    tokens_in = number(usage.get("prompt_tokens", usage.get("input_tokens")))
-    tokens_out = number(usage.get("completion_tokens", usage.get("output_tokens")))
-    total = tokens_in * number(pricing.get("prompt"))
-    total += tokens_out * number(pricing.get("completion"))
+    count = tokens(usage)
+    cached = number(count.get("tokens_cached"))
+    total = (number(count.get("tokens_in")) - cached) * number(pricing.get("prompt"))
+    total += cached * number(pricing.get("input_cache_read") or pricing.get("prompt"))
+    total += number(count.get("tokens_out")) * number(pricing.get("completion"))
     return {"estimated_cost_usd": plain(total)} if total else {"price": price_text(entry)}
+
+
+def tokens(usage: Any) -> dict[str, Any]:
+    """What an answer says about its tokens, those from the model's cache included."""
+    usage = usage if isinstance(usage, dict) else {}
+    details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+    found = {
+        "tokens_in": usage.get("prompt_tokens", usage.get("input_tokens")),
+        "tokens_cached": details.get("cached_tokens") if isinstance(details, dict) else None,
+        "tokens_out": usage.get("completion_tokens", usage.get("output_tokens")),
+    }
+    return {name: count for name, count in found.items() if count is not None}
+
+
+def about_tokens(words: str) -> int:
+    """A rough count, rather too high than too low: four letters a token, or one other sign."""
+    simple = sum(1 for sign in words if sign < "\x80")
+    return simple // 4 + len(words) - simple + 1
+
+
+def search_price(model: str) -> str:
+    if model in SEARCH_PRICES:
+        return f"{SEARCH_PRICES[model]} per search on top (read {SEARCH_PRICES_READ})"
+    return f"a search costs extra; see https://opengateway.ai/models/{model}"
 
 
 def dry_run(args: argparse.Namespace, gateway: Gateway, model: str, **about: Any) -> bool:
@@ -177,26 +206,99 @@ def chat(args: argparse.Namespace, gateway: Gateway) -> None:
     prompt = "\n\n".join(part for part in parts if part.strip())
     if not prompt:
         raise Stop("Give a prompt, or --file with a text file.")
-    images, target = data_urls(args.image), Target(args.out, "chat") if args.out else None
-    line, responses = line_up(args, gateway)
+    several = compared(args)
+    earlier = carry_on(args)
+    images = data_urls(args.image, earlier)
+    target = Target(args.out, "chat") if args.out else None
+    turns = [*earlier, {"prompt": prompt, "images": images}]
+    asked = [
+        argparse.Namespace(**{**vars(args), "model": model, "fallback": ["none"]})
+        for model in several
+    ] or [args]
+    lines = [line_up(each, gateway) for each in asked]
     if args.dry_run:
-        spare = [{"model": model, **cost(gateway, model)} for model in line[1:]]
-        price = {"model": args.model, **cost(gateway, args.model)}
-        show({"dry_run": "Nothing was sent or billed.", **price, "if_blocked": spare})
+        show(chat_price(asked, gateway, lines, turns))
         return
     options = (args.system, args.max_tokens, args.temperature, args.effort, args.json, args.web)
 
+    def answer(each: argparse.Namespace, line: list[str], responses: bool) -> dict[str, Any]:
+        result = ask(each, gateway, turns, line, responses)
+        return {**result, **keep(each, gateway, turns[-1], result["text"])}
+
     def work() -> dict[str, Any]:
-        return ask(args, gateway, prompt, images, line, responses)
+        if several:
+            return {"answers": ask_all(answer, asked, lines)}
+        return answer(args, *lines[0])
 
     # The list as it was asked for, so that a change in the catalog is no new request.
-    request = [args.model, wanted_fallbacks(args), prompt, images, options]
+    who = several or [args.model, wanted_fallbacks(args)]
+    request = [who, prompt, images, options, args.conversation]
     result, new = once("chat", request, work, again=args.again)
+    if not several:
+        words = finish(result, args, gateway, new)
+        give_text(words or "(The model returned no text.)", target, "md", result)
+        return
+    said, spent = [], []
+    for each, one in zip(asked, result["answers"]):
+        if "error" in one:
+            words = f"(No answer. {one['error']})"
+        else:
+            words = finish(one, each, gateway, new) or "(The model returned no text.)"
+            spent.append(one)
+        said.append(f"## {each.model}\n\n{words}")
+    if new:
+        exact = all("cost_usd" in one for one in spent)
+        total = sum(number(one.get("cost_usd", one.get("estimated_cost_usd"))) for one in spent)
+        result["total_cost_usd" if exact else "estimated_total_cost_usd"] = plain(total)
+    give_text("\n\n".join(said), target, "md", result)
+
+
+def compared(args: argparse.Namespace) -> list[str]:
+    """The models to compare, or an empty list when one is asked."""
+    models = list(dict.fromkeys(args.compare))
+    if models and (args.model or args.fallback):
+        raise Stop("Give --compare alone, without --model or --fallback. Nothing was sent.")
+    if models and not 2 <= len(models) <= 5:
+        raise Stop("--compare needs two to five different models. Nothing was sent.")
+    return models
+
+
+def carry_on(args: argparse.Namespace) -> list[dict[str, Any]]:
+    """The earlier turns; what was set in them goes into ``args``, and so does the default."""
+    turns = local.read_talk(args.conversation) if args.conversation else []
+    if turns:
+        if args.system:
+            raise Stop("--system can't change within a conversation. Nothing was sent.")
+        last = turns[-1]
+        args.system, args.effort = last["system"], args.effort or last["effort"]
+        args.model = args.model or last["model"]
+    args.model = args.model or CHAT_MODEL
+    return turns
+
+
+def keep(args: argparse.Namespace, gateway: Gateway, turn: Any, words: str) -> dict[str, Any]:
+    """Keep this turn on the computer, so that it can be carried on."""
+    if not words or os.environ.get("OPENGATEWAY_KEEP_CHATS", "").strip().lower() == "off":
+        return {}
+
+    def clean(text: Optional[str]) -> Optional[str]:
+        return text.replace(gateway.key, "[API key]") if text and gateway.key else text
+
+    kept = {"prompt": clean(turn["prompt"]), "images": turn["images"], "answer": clean(words)}
+    kept.update(model=args.model, system=clean(args.system), effort=args.effort)
+    try:
+        return {"conversation": local.keep_talk(args.conversation or "", kept)}
+    except Stop as stop:
+        return {"note": f"This chat can't be carried on, because it was not kept: {stop}"}
+
+
+def finish(result: dict[str, Any], args: argparse.Namespace, gateway: Gateway, new: bool) -> str:
+    """Take the answer out of ``result`` and add what it cost and what the user should hear."""
     usage = result.pop("usage", None)
     answer = result.pop("text")
     if new:
         notes, model = [result.get("note")], result["model"]
-        result.update(cost(gateway, model, usage=usage))
+        result.update({**tokens(usage), **cost(gateway, model, usage=usage)})
         if result.get("instead_of"):
             prices = [cost(gateway, name).get("price") for name in (model, args.model)]
             notes.append(
@@ -206,14 +308,78 @@ def chat(args: argparse.Namespace, gateway: Gateway) -> None:
         if args.web and not result.get("searches") and not result.get("sources"):
             notes.append("Nothing shows that the model searched the web; don't call this current.")
         elif args.web and "cost_usd" not in result:
-            notes.append(f"Searches cost extra, about $0.01 each; see: cost {result.get('id')}")
+            notes.append(
+                f"The estimate leaves out the web search: {search_price(model)}. For the total "
+                f"see: cost {result.get('id')}"
+            )
         if any(notes):
             result["note"] = " ".join(filter(None, notes))
-    give_text(answer or "(The model returned no text.)", target, "md", result)
+    return answer
+
+
+def ask_all(answer: Any, asked: list[argparse.Namespace], lines: list[Any]) -> list[Any]:
+    """Every model's answer. One model's failure doesn't lose what the others said."""
+    found: list[Any] = [None] * len(asked)
+
+    def run(number: int) -> None:
+        try:
+            found[number] = answer(asked[number], *lines[number])
+        except Stop as stop:
+            found[number] = stop
+        except Exception as exc:
+            found[number] = Stop(f"Unexpected {type(exc).__name__}: {exc}", MAYBE_BILLED)
+
+    threads = [threading.Thread(target=run, args=(n,), daemon=True) for n in range(len(asked))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if all(isinstance(one, Stop) for one in found):
+        words = [f"{each.model}: {stop}" for each, stop in zip(asked, found)]
+        raise Stop("No model answered.\n" + "\n".join(words), max(stop.code for stop in found))
+    return [
+        {"model": each.model, "error": str(one)} if isinstance(one, Stop) else one
+        for each, one in zip(asked, found)
+    ]
+
+
+def chat_price(
+    asked: list[argparse.Namespace], gateway: Gateway, lines: list[Any], turns: list[Any]
+) -> dict[str, Any]:
+    """The answer to ``--dry-run``. Only the input can be counted before the model has answered."""
+    words = (asked[0].system or "") + "".join(t["prompt"] + t.get("answer", "") for t in turns)
+    count, limit, rows = about_tokens(words), asked[0].max_tokens, []
+    totals: dict[str, float] = {}
+    for each in asked:
+        row = {"model": each.model, **cost(gateway, each.model)}
+        about = {"estimated_input_cost_usd": 0, "estimated_cost_at_full_length_usd": limit}
+        for name, length in about.items():
+            usage = {"input_tokens": count, "output_tokens": length}
+            read = {} if length is None else cost(gateway, each.model, usage=usage)
+            if "estimated_cost_usd" in read:
+                row["about_input_tokens"], row[name] = count, read["estimated_cost_usd"]
+                totals[f"total_{name}"] = totals.get(f"total_{name}", 0) + number(row[name])
+        rows.append(row)
+    spare = [{"model": model, **cost(gateway, model)} for model in lines[0][0][1:]]
+    if asked[0].web:
+        for row in (*rows, *spare):
+            row["web_search"] = search_price(row["model"])
+    notes = []
+    if turns[1:]:
+        notes.append("As if nothing came from the model's cache; only the answer shows that.")
+    if any(turn["images"] for turn in turns):
+        notes.append("The pictures are billed as input tokens too and aren't counted here.")
+    note = {"note": " ".join(notes)} if notes else {}
+    result: dict[str, Any] = {"dry_run": "Nothing was sent or billed."}
+    if len(asked) == 1:
+        return {**result, **rows[0], **note, "if_blocked": spare}
+    return {**result, "models": rows, **{k: plain(v) for k, v in totals.items()}, **note}
 
 
 def wanted_fallbacks(args: argparse.Namespace) -> list[str]:
-    asked = args.fallback or CHAT_FALLBACKS
+    # Nobody chose the default ones, so none of them may search at a price that isn't known here.
+    default = [m for m in CHAT_FALLBACKS if m in SEARCH_PRICES or not args.web]
+    asked = args.fallback or default
     return [] if "none" in asked else [m for m in dict.fromkeys(asked) if m != args.model]
 
 
@@ -243,20 +409,20 @@ def line_up(args: argparse.Namespace, gateway: Gateway) -> tuple[list[str], bool
 def ask(
     args: argparse.Namespace,
     gateway: Gateway,
-    prompt: str,
-    images: list[str],
+    turns: list[dict[str, Any]],
     line: list[str],
     responses: bool,
 ) -> dict[str, Any]:
     """The answer of the first model in ``line`` that isn't blocked.
 
+    ``turns`` hold ``prompt``, ``images`` and, but for the last one, the ``answer``.
     Once a model was tried, OpenGateway itself goes on to the next one. What is sent again here
     was refused before any model started, so nothing is paid twice.
     """
     tools = names = SEARCH_TOOLS if args.web else [""]
     while True:
         try:
-            body = chat_request(args, prompt, images, line, responses, tools[0])
+            body = chat_request(args, turns, line, responses, tools[0])
             result = read_chat(gateway.post(*body))
             break
         except Refused as exc:
@@ -304,18 +470,18 @@ def give_text(words: str, target: Optional[Target], ext: str, details: dict[str,
     show(details, sys.stderr)
 
 
-def data_urls(paths: list[str]) -> list[str]:
+def data_urls(paths: list[str], earlier: Any = ()) -> list[str]:
     """Pictures as data URLs, within OpenGateway's limits for one request."""
     found = [load_media(path, ("image/",), MAX_IMAGE) for path in paths]
-    if sum(len(raw) for _, raw, _ in found) > MAX_IMAGES:
+    before = sum(len(url) * 3 // 4 for turn in earlier for url in turn["images"])
+    if before + sum(len(raw) for _, raw, _ in found) > MAX_IMAGES:
         raise Stop("All images together may be at most 32 MiB.")
     return [f"data:{mime};base64,{base64.b64encode(raw).decode()}" for _, raw, mime in found]
 
 
 def chat_request(
     args: argparse.Namespace,
-    prompt: str,
-    images: list[str],
+    turns: list[dict[str, Any]],
     line: list[str],
     responses: bool,
     search: str,
@@ -326,9 +492,14 @@ def chat_request(
     if args.temperature is not None:
         body["temperature"] = args.temperature
     if responses:
-        parts = [{"type": "input_image", "image_url": url} for url in images]
-        parts.append({"type": "input_text", "text": prompt})
-        body["input"] = [{"type": "message", "role": "user", "content": parts}]
+        body["input"] = []
+        for turn in turns:
+            parts = [{"type": "input_image", "image_url": url} for url in turn["images"]]
+            parts.append({"type": "input_text", "text": turn["prompt"]})
+            body["input"].append({"type": "message", "role": "user", "content": parts})
+            if "answer" in turn:
+                parts = [{"type": "output_text", "text": turn["answer"]}]
+                body["input"].append({"type": "message", "role": "assistant", "content": parts})
         if args.system:
             body["instructions"] = args.system
         if args.max_tokens:
@@ -341,12 +512,15 @@ def chat_request(
             # Without "required" the model may answer from memory and make up addresses.
             body.update(tools=[{"type": search}], tool_choice="required")
         return "/responses", body
-    content: Any = prompt
-    if images:
-        content = [{"type": "image_url", "image_url": {"url": url}} for url in images]
-        content.append({"type": "text", "text": prompt})
-    system = [{"role": "system", "content": args.system}] if args.system else []
-    body["messages"] = system + [{"role": "user", "content": content}]
+    body["messages"] = [{"role": "system", "content": args.system}] if args.system else []
+    for turn in turns:
+        content: Any = turn["prompt"]
+        if turn["images"]:
+            content = [{"type": "image_url", "image_url": {"url": url}} for url in turn["images"]]
+            content.append({"type": "text", "text": turn["prompt"]})
+        body["messages"].append({"role": "user", "content": content})
+        if "answer" in turn:
+            body["messages"].append({"role": "assistant", "content": turn["answer"]})
     body["stream_options"] = {"include_usage": True}
     if args.max_tokens:
         body["max_completion_tokens"] = args.max_tokens
@@ -913,17 +1087,34 @@ def parser() -> argparse.ArgumentParser:
     text_file = {"metavar": "PATH", "help": "read the text from a file"}
     several: dict[str, Any] = {"action": "append", "default": [], "metavar": "PATH"}
 
-    c = add("chat", chat, "Ask a model. Paid per token.", CHAT_MODEL)
+    c = add("chat", chat, "Ask a model, or several at once. Paid per token.", CHAT_MODEL)
+    c.set_defaults(model=None)  # So that a conversation can keep its own.
     c.add_argument("prompt", nargs="?", help='the whole request, or "-" to read it from stdin')
     c.add_argument("--file", **several, help="add a text file; repeatable")
     c.add_argument("--image", **several, help="show a picture; repeatable")
-    c.add_argument("--web", action="store_true", help="search the web, about $0.01 a search")
+    searches = ", ".join(f"{price} with {model}" for model, price in SEARCH_PRICES.items())
+    c.add_argument("--web", action="store_true", help=f"search the web; each costs {searches}")
+    c.add_argument(
+        "--compare",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="ask this model and the other --compare ones at once and show their answers under "
+        "each other; two to five, each is billed",
+    )
+    c.add_argument(
+        "--continue",
+        dest="conversation",
+        metavar="ID",
+        help="carry on a chat: the conversation value that the answer came with; kept for "
+        f"{local.KEPT_HOURS} hours",
+    )
     c.add_argument(
         "--fallback",
         action="append",
         metavar="ID",
         help="a model that answers if the asked one is blocked; repeatable, tried in this order; "
-        f'"none" for nobody; default {", then ".join(CHAT_FALLBACKS)}',
+        f'"none" for nobody; default {", then ".join(CHAT_FALLBACKS)}, with --web only the first',
     )
     c.add_argument("--system", help="standing instructions")
     c.add_argument("--effort", help="reasoning effort: none, minimal, low, medium, high, xhigh")

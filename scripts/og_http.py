@@ -24,7 +24,7 @@ from urllib.parse import urlencode, urljoin, urlparse
 
 from og_local import MAYBE_BILLED, OUTSIDE, Stop, Target
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 BASE_URL = "https://apis.opengateway.ai/v1"
 FREE_TIMEOUT_S = 30.0
 PAID_TIMEOUT_S = 540.0
