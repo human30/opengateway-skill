@@ -49,6 +49,7 @@ MODELS = [
             "prompt": "0.00000003",
             "completion": "0.00000012",
             "discount_percent": "90",
+            "input_cache_read": "0.000000001",
         },
     },
     {
@@ -96,6 +97,7 @@ class Gateway:
         self.requests = []  # (method, path, headers, body)
         self.rules = {}  # path -> list of callables(handler, body) used up one by one
         self.blocked = {}  # model -> (status, code) of its provider's refusal
+        self.cached = 0  # Input tokens that are said to come from the cache.
         self.video_polls_left = 1
         self.lock = threading.Lock()
         gateway = self
@@ -213,7 +215,12 @@ class Gateway:
                     {
                         "id": "chatcmpl-1",
                         "choices": [],
-                        "usage": {"prompt_tokens": 3, "completion_tokens": 5, "cost": 0.0001},
+                        "usage": {
+                            "prompt_tokens": 3,
+                            "prompt_tokens_details": {"cached_tokens": self.cached},
+                            "completion_tokens": 5,
+                            "cost": 0.0001,
+                        },
                     },
                 ]
             )
@@ -234,7 +241,11 @@ class Gateway:
                             "id": "resp_1",
                             "status": "completed",
                             "output": output if json.loads(body).get("tools") else [],
-                            "usage": {"input_tokens": 2, "output_tokens": 4},
+                            "usage": {
+                                "input_tokens": 2,
+                                "input_tokens_details": {"cached_tokens": self.cached},
+                                "output_tokens": 4,
+                            },
                         },
                     },
                 ],

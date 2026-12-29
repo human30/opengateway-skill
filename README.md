@@ -34,11 +34,11 @@ To update, run `git -C "$HOME/.gemini/config/skills/opengateway" pull`. To chang
 
 ## What it can do
 
-All costs come out of your OpenGateway balance. Prices are the values seen on OpenGateway's model pages on 2026-12-26 (on 2026-12-27 for `chat`), so they may change.
+All costs come out of your OpenGateway balance. Prices are the values seen on OpenGateway's model pages on 2026-12-26 (on 2026-12-29 for `chat`), so they may change.
 
 | What you want to do | Command | Cost |
 | --- | --- | --- |
-| Ask another model (including files, images, and web search) | `chat` | Per token. The default model `deepseek/deepseek-v4.1-flash-eco` costs $0.03 input and $0.12 output per 1 million tokens (90% off; the list price is $0.30 and $1.20). Web search costs about $0.01 per search |
+| Ask another model, or several at once (including files, images, and web search) | `chat` | Per token. The default model `deepseek/deepseek-v4.1-flash-eco` costs $0.03 input and $0.12 output per 1 million tokens (90% off; the list price is $0.30 and $1.20). Each web search costs $0.007 more with the default model and $0.010 with GPT-6 Luna |
 | Turn text into speech | `speak` | $10 per 1 million characters |
 | Turn a recording into text | `transcribe` | $0.002 per minute |
 | Create and edit images | `image` | The default model costs $0.010 per image |
@@ -54,7 +54,12 @@ You can ask the agent in natural language, or use it directly in the terminal. O
 - To choose others, add `--fallback MODEL_ID`. Repeat it to set the order.
 - To switch it off, add `--fallback none`. You can also just tell the agent.
 - It does not move on when your request itself was refused, for example by a content policy.
+- For a web search only GPT-6 Luna stands in, because Claude Haiku's page names no search price.
 - Only `chat` does this. The other commands always use one model.
+
+**You can ask several models at once.** Say "ask GPT-6 Luna and Claude Haiku the same thing and compare", or add `--compare MODEL_ID` two to five times. The models answer at the same time, their answers under each other. Each of them is billed, and the result shows the total. If one fails, you still get the others, and nobody stands in for it.
+
+**You can carry on a chat.** Say "ask that model again", or pass the `conversation` value of an answer with `--continue`. The earlier questions and answers go out once more with the new one, because models remember nothing by themselves. So a long chat costs more input each time, but models charge less for what is still in their cache. OpenGateway documents five minutes for that; Eco still had it after 58 minutes when we measured on 2026-12-25. The result shows how many tokens came from the cache. Changing the model, the reasoning effort or web search starts the cache over.
 
 **Live (real-time voice conversation) is not supported.** OpenGateway has no real-time model.
 
@@ -64,13 +69,15 @@ Antigravity already has image generation and web search, so this skill is set up
 
 - **It does not pay twice.** Paid requests are not retried automatically. They are sent again, or to the next model, only when OpenGateway replies that it rejected the request before starting.
 - **It remembers the same request for one hour.** If you call it again, it returns the earlier result instead of charging you again. If a request was cut off without a response, it warns that you may have been charged and stops. Add `--again` only when you really want to create a new one. Videos are remembered for one day.
-- **You can see the price first.** Add `--dry-run` to see only the price without sending the request. For `chat` it also shows the prices of the models that may stand in. For videos, the agent is set up to state the price and ask first.
+- **You can see the price first.** Add `--dry-run` to see only the price without sending the request. For `chat` it also shows the prices of the models that may stand in, and for several models the total. Nobody can know beforehand what comes from the cache, so the price of carrying on a chat is the one without it. For videos, the agent is set up to state the price and ask first.
 - **Video ordering and retrieval are separate.** The job ID is kept, so you can retrieve it later.
 - **It does not send secret files.** Images and audio are checked by their contents, and `.env` and key files are rejected.
 - **It does not overwrite existing files.** It also does not save into system folders or folders such as `.ssh`.
 - **The key is sent only to OpenGateway.** It lives in a file only you can read, and Antigravity's terminal sandbox cannot see this folder. However, commands you allow to run outside the sandbox can read it, so setting a usage limit on the key is safer.
 
 Responses to recent requests also remain in `~/.config/opengateway/requests` for one day. Video orders remain for 30 days.
+
+So that you can carry on a chat, your questions, pictures and the answers are kept in `~/.config/opengateway/conversations`, readable only by you, for 24 hours after the last answer. Older ones are deleted the next time you use `chat`. Set the environment variable `OPENGATEWAY_KEEP_CHATS=off` to keep none.
 
 ## Avoiding repeated prompts
 

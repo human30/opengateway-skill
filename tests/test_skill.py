@@ -10,12 +10,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
 from fake_gateway import ECO, HAIKU, KEY, LUNA, MP3, MP4, WAV, Gateway, error, hang_up, png, slow
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SOL = "openai/gpt-6-sol"
 SCRIPT = os.path.join(ROOT, "scripts", "opengateway.py")
 
 
@@ -209,7 +211,10 @@ class ChatTest(Case):
         details = json.loads(err)
         self.assertEqual((details["model"], details["searches"]), (ECO, 1))
         self.assertEqual(details["sources"], ["https://example.com/news"])
+        self.assertIn("$0.007 per search", details["note"])
         self.assertIn("see: cost resp_1", details["note"])
+        # Claude Haiku's page names no price for a search, so it doesn't stand in unasked.
+        self.assertEqual(self.sent("/responses")["extra"], {"fallbacks": [LUNA]})
         self.assertEqual(self.sent("/responses", 0)["tools"], [{"type": "web_search"}])
         self.assertEqual(self.sent("/responses", 1)["tools"], [{"type": "web_search_preview"}])
         self.assertEqual(self.sent("/responses")["tool_choice"], "required")
@@ -262,7 +267,7 @@ class FallbackTest(Case):
         details = self.details("--web")
         self.assertEqual((details["model"], details["estimated_cost_usd"]), (LUNA, "0.0000022"))
         self.assertIn("could not answer", details["note"])
-        self.assertIn("Searches cost extra", details["note"])
+        self.assertIn("$0.010 per search", details["note"])
 
     def test_a_name_without_maker_or_with_a_date_is_understood(self):
         for number, (said, model) in enumerate(
@@ -307,7 +312,7 @@ class FallbackTest(Case):
     def test_a_model_that_cannot_search_is_passed_over(self):
         refusal = error(400, "", "This model does not support the web_search tool")
         self.gateway.next("/responses", refusal, refusal)
-        details = self.details("--web")
+        details = self.details("--web", "--fallback", LUNA, "--fallback", HAIKU)
         self.assertEqual((details["model"], details["instead_of"]), (LUNA, ECO))
         self.assertEqual(self.lines("/responses")[-1], [LUNA, HAIKU])
         self.assertEqual(self.sent("/responses")["tools"], [{"type": "web_search"}])
@@ -321,6 +326,157 @@ class FallbackTest(Case):
         self.gateway.next("/chat/completions", hang_up)
         self.error("chat", "hu", code=3)
         self.assertEqual(len(self.lines()), 4)
+
+
+class CompareTest(Case):
+    def ask(self, *args, models=(ECO, LUNA), **more):
+        flags = [part for model in models for part in ("--compare", model)]
+        return self.run_it("chat", *(args or ["hi"]), *flags, **more)
+
+    def test_answers_come_under_each_other(self):
+        self.gateway.blocked[LUNA] = (503, "service_unavailable")
+        out, err = self.ask(models=[ECO, LUNA, SOL])
+        out = out.replace("\r\n", "\n")  # Windows.
+        self.assertIn(f"## {ECO}\n\nYou said: hi\n\n## {LUNA}\n\n(No answer. ", out)
+        self.assertTrue(out.strip().endswith(f"## {SOL}\n\nHello from responses"), out)
+        details = json.loads(err)
+        eco, luna, sol = details["answers"]
+        self.assertEqual((eco["model"], eco["cost_usd"]), (ECO, "0.0001"))
+        self.assertIn("may already have been billed", luna["error"])
+        self.assertEqual((sol["model"], sol["estimated_cost_usd"]), (SOL, "0.000044"))
+        self.assertEqual(details["estimated_total_cost_usd"], "0.000144")
+        bodies = [json.loads(r[3]) for r in self.gateway.posts("/chat/completions")]
+        self.assertEqual([body for body in bodies if "extra" in body], [])  # Nobody stands in.
+        again = json.loads(self.ask(models=[ECO, LUNA, SOL])[1])
+        self.assertIn("nothing was billed now", again["note"])
+        self.assertEqual(len(self.gateway.posts("/chat/completions")), 2)
+
+    def test_the_models_are_asked_at_the_same_time(self):
+        both = threading.Barrier(2, timeout=15)
+
+        def rule(http, body):
+            both.wait()
+            self.gateway.answer(http, "/chat/completions", body)
+
+        self.gateway.next("/chat/completions", rule, rule)
+        self.assertEqual(json.loads(self.ask()[1])["total_cost_usd"], "0.0002")
+
+    def test_no_model_answers(self):
+        self.gateway.blocked = {ECO: (402, ""), LUNA: (402, "")}
+        said = self.ask(code=1)[1]
+        self.assertIn("No model answered", said)
+        self.assertEqual(said.count("HTTP 402"), 2)
+        self.gateway.blocked[LUNA] = (503, "")
+        self.assertIn("No model answered", self.ask(code=3)[1])
+
+    def test_the_price_has_a_total(self):
+        shown = json.loads(self.ask("안녕" * 500, "--max-tokens", "1000", "--dry-run")[0])
+        eco, luna = shown["models"]
+        self.assertEqual((eco["model"], luna["model"]), (ECO, LUNA))
+        self.assertEqual(eco["estimated_input_cost_usd"], "0.00003003")
+        self.assertEqual(eco["estimated_cost_at_full_length_usd"], "0.00015003")
+        self.assertEqual(shown["total_estimated_input_cost_usd"], "0.00013013")
+        self.assertEqual(shown["total_estimated_cost_at_full_length_usd"], "0.00075013")
+        self.assertEqual([r for r in self.gateway.requests if r[0] == "POST"], [])
+
+    def test_wrong_choices_cost_nothing(self):
+        self.assertIn("--compare alone", self.ask("hi", "--model", HAIKU, code=1)[1])
+        self.assertIn("--compare alone", self.ask("hi", "--fallback", HAIKU, code=1)[1])
+        self.assertIn("two to five", self.ask(models=[ECO, ECO], code=1)[1])
+        self.assertEqual(self.gateway.requests, [])
+
+
+class ConversationTest(Case):
+    def ask(self, prompt, *args, **more):
+        return json.loads(self.run_it("chat", prompt, *args, **more)[1])
+
+    def kept(self):
+        folder = os.path.join(self.home, ".config", "opengateway", "conversations")
+        return [os.path.join(folder, name) for name in sorted(os.listdir(folder))]
+
+    def test_a_chat_is_carried_on(self):
+        picture = self.file("a.png", png())
+        options = ("--system", "Be brief", "--effort", "low", "--model", LUNA)
+        first = self.ask("one", "--image", picture, *options)
+        before = self.sent("/chat/completions")
+        self.gateway.cached = 2
+        second = self.ask("two", "--continue", first["conversation"])
+        self.assertEqual((second["tokens_in"], second["tokens_cached"]), (3, 2))
+        body = self.sent("/chat/completions")
+        # To the letter what went out before, or the cache would not know it.
+        length = len(before["messages"])
+        self.assertEqual(json.dumps(body["messages"][:length]), json.dumps(before["messages"]))
+        self.assertEqual([m["role"] for m in body["messages"][length:]], ["assistant", "user"])
+        self.assertEqual((body["model"], body["reasoning_effort"]), (LUNA, "low"))
+        self.ask("three", "--continue", second["conversation"], "--model", ECO)
+        body = self.sent("/chat/completions")
+        self.assertEqual((body["model"], len(body["messages"])), (ECO, 6))
+
+    def test_two_questions_after_one_answer_stay_apart(self):
+        first = self.ask("one")["conversation"]
+        for prompt in ("two", "other"):
+            self.ask(prompt, "--continue", first)
+            asked = [m["content"] for m in self.sent("/chat/completions")["messages"]]
+            self.assertEqual(asked, ["one", "You said: one", prompt])
+        # The same question after the same answer is a repeated command; later on it is a new one.
+        again = self.ask("two", "--continue", first)
+        self.assertIn("nothing was billed now", again["note"])
+        self.ask("two", "--continue", again["conversation"])
+        self.assertEqual(len(self.sent("/chat/completions")["messages"]), 5)
+        self.assertEqual(len(self.gateway.posts("/chat/completions")), 4)
+
+    def test_a_search_is_carried_on(self):
+        first = self.ask("news?", "--web")["conversation"]
+        self.ask("more?", "--web", "--continue", first)
+        user, answer, _ = self.sent("/responses")["input"]
+        self.assertEqual(user["content"], [{"type": "input_text", "text": "news?"}])
+        said = [{"type": "output_text", "text": "Hello from responses"}]
+        self.assertEqual((answer["role"], answer["content"]), ("assistant", said))
+
+    def test_one_of_several_answers_is_carried_on(self):
+        _, sol = self.ask("one", "--compare", ECO, "--compare", SOL)["answers"]
+        self.assertEqual(self.ask("two", "--continue", sol["conversation"])["model"], SOL)
+
+    def test_the_price_counts_all_turns_as_if_nothing_were_cached(self):
+        first = self.ask("a" * 400)["conversation"]
+        shown = self.result("chat", "b" * 400, "--continue", first, "--dry-run")
+        self.assertEqual(shown["about_input_tokens"], (400 + 10 + 400 + 400) // 4 + 1)
+        self.assertIn("As if nothing came from the model's cache", shown["note"])
+
+    def test_cached_tokens_are_cheaper(self):
+        self.gateway.cached = 1
+        self.assertEqual(self.ask("hi", "--web")["estimated_cost_usd"], "0.00000051")
+
+    def test_chats_are_private_and_expire(self):
+        first = self.ask("one")["conversation"]
+        second = self.ask("two", "--continue", first)["conversation"]
+        for path in self.kept() if os.name != "nt" else ():
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
+        almost, over = time.time() - 23 * 3600, time.time() - 25 * 3600
+        for path in self.kept():
+            os.utime(path, (almost, almost))
+        self.ask("three", "--continue", second)  # Using a chat keeps all of it for another day.
+        self.assertTrue(all(os.stat(path).st_mtime > almost + 60 for path in self.kept()))
+        os.utime(next(path for path in self.kept() if first in path), (over, over))
+        paid = len(self.gateway.posts("/chat/completions"))
+        for wrong in (second, "../../key", "0123456789abcdef"):
+            said = self.error("chat", "four", "--continue", wrong)
+            self.assertIn("has no conversation", said)
+        said = self.error("chat", "x", "--continue", self.ask("another")["conversation"], "--system", "y")
+        self.assertIn("--system can't change", said)
+        self.assertEqual(len(self.gateway.posts("/chat/completions")), paid + 1)
+
+    def test_keeping_chats_can_be_switched_off(self):
+        self.assertNotIn("conversation", self.ask("hi", OPENGATEWAY_KEEP_CHATS="off"))
+        folder = os.path.join(self.home, ".config", "opengateway", "conversations")
+        self.assertFalse(os.path.exists(folder))
+
+    def test_an_answer_that_cannot_be_kept_still_arrives(self):
+        self.file(os.path.join("home", ".config", "opengateway", "conversations"), "in the way")
+        out, err = self.run_it("chat", "hi")
+        self.assertEqual(out.strip(), "You said: hi")
+        self.assertIn("can't be carried on", json.loads(err)["note"])
 
 
 class MoneyTest(Case):
