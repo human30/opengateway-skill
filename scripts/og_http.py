@@ -22,7 +22,7 @@ from collections.abc import Iterator
 from typing import Any, Optional
 from urllib.parse import urlencode, urljoin, urlparse
 
-from og_local import MAYBE_BILLED, OUTSIDE, Stop, Target
+from og_local import MAYBE_BILLED, OUTSIDE, Stop, Target, extension, sniff
 
 VERSION = "0.3.0"
 BASE_URL = "https://apis.opengateway.ai/v1"
@@ -278,8 +278,13 @@ class Gateway:
         except NoAnswer as exc:
             raise Unanswered(str(exc)) from None
 
-    def download(self, url: str, target: Target, ext: str, timeout: float = 120.0) -> str:
-        """Save a result file. Only OpenGateway itself gets the key, never a file server."""
+    def download(
+        self, url: str, target: Target, ext: str, timeout: float = 120.0, *, picture: bool = False
+    ) -> str:
+        """Save a result file. Only OpenGateway itself gets the key, never a file server.
+
+        With ``picture``, anything else is turned down, and the content decides on the extension.
+        """
         for _ in range(4):
             own = urlparse(url)[:2] == urlparse(self.base)[:2]
             if not own:
@@ -290,16 +295,29 @@ class Gateway:
                     continue
                 if reply.status != 200:
                     raise NoAnswer(f"the file server answered HTTP {reply.status}")
-                return _save(reply, target, ext)
+                return _save(reply, target, ext, picture)
         raise NoAnswer("too many redirects")
 
 
-def _save(reply: Reply, target: Target, ext: str) -> str:
+def picture_type(raw: bytes) -> str:
+    """The extension for a picture that came back, which has to be one by its content."""
+    mime = sniff(raw)
+    if not mime.startswith("image/"):
+        raise NoAnswer(f"what came back is not a picture but {mime or 'something unknown'}")
+    return extension(mime, "png")
+
+
+def _save(reply: Reply, target: Target, ext: str, picture: bool) -> str:
     """Write an answer to disk, and remove the file again when it arrives broken."""
+    chunks = reply.chunks(MAX_VIDEO)
+    first = next(chunks, b"")
+    if picture and first:
+        ext = picture_type(first)
     handle, path = target.create(ext)
     try:
         with handle:
-            for chunk in reply.chunks(MAX_VIDEO):
+            handle.write(first)
+            for chunk in chunks:
                 handle.write(chunk)
             if handle.tell() == 0:
                 raise NoAnswer("the file was empty")

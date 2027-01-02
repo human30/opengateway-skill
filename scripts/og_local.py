@@ -7,6 +7,8 @@ away, overwrite somebody's work or pay twice. Nothing here talks to the network.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -16,6 +18,11 @@ import tempfile
 import time
 from collections.abc import Iterator
 from typing import Any, BinaryIO, Callable, Optional
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 FAILED, MAYBE_BILLED = 1, 3  # Exit codes; argparse uses 2.
 
@@ -42,9 +49,13 @@ def _write_private(path: str, text: str) -> None:
     try:
         os.makedirs(folder, mode=0o700, exist_ok=True)
         fd, temporary = tempfile.mkstemp(dir=folder)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.replace(temporary, path)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(temporary, path)
+        except BaseException:
+            _forget(temporary)
+            raise
     except OSError as exc:
         raise Stop(f"Can't write to {folder}: {exc.strerror}. {OUTSIDE}") from None
 
@@ -267,9 +278,16 @@ class Target:
         raise Stop(f"No free file name left for {stem} in {self.folder}.")
 
     def save(self, raw: bytes, ext: str) -> str:
-        handle, path = self.create(ext)
-        with handle:
-            handle.write(raw)
+        """Save what was paid for, so a failure here never counts as "nothing billed"."""
+        path = ""
+        try:
+            handle, path = self.create(ext)
+            with handle:
+                handle.write(raw)
+        except (OSError, Stop) as exc:
+            if path:
+                _forget(path)
+            raise Stop(f"The result could not be saved: {exc}", MAYBE_BILLED) from None
         return path
 
 
@@ -278,6 +296,90 @@ class Target:
 _HOUR = 3600.0
 _SAME_FOR = {"video": 24 * _HOUR}  # How long a request counts as "the same again".
 _KEPT_FOR = {"video": 30 * 24 * _HOUR}
+
+
+unrecorded: list[str] = []  # What went wrong after something was paid for.
+
+
+class _Lock:
+    """A file that one command at a time can hold. The system frees it when that command dies.
+
+    Every lock but the one of ``_alone`` is taken, and its file removed, only inside ``_alone``.
+    """
+
+    _BUSY = (errno.EACCES, errno.EAGAIN, errno.EDEADLK, getattr(errno, "EDEADLOCK", errno.EAGAIN))
+
+    def __init__(self, name: str):
+        self.path, self._fd = os.path.join(_locks(), f"{name}.lock"), -1
+
+    def take(self, wait: float = 0) -> bool:
+        until = time.monotonic() + wait
+        try:
+            os.makedirs(_locks(), mode=0o700, exist_ok=True)
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            raise Stop(f"Can't write to {_locks()}: {exc.strerror}. {OUTSIDE}") from None
+        try:
+            while not self._try(fd):
+                if time.monotonic() >= until:
+                    return False
+                time.sleep(0.02)
+            self._fd, fd = fd, -1
+            return True
+        except OSError as exc:
+            raise Stop(f"Can't lock files in {_locks()}: {exc.strerror}. {OUTSIDE}") from None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    def _try(self, fd: int) -> bool:
+        try:
+            if os.name == "nt":
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in self._BUSY:
+                return False
+            raise
+        return True
+
+    def drop(self) -> None:
+        fd, self._fd = self._fd, -1
+        if fd >= 0:
+            if os.name == "nt":
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def _alone() -> Iterator[None]:
+    """Keep other commands away from the records for a moment, never while a request runs."""
+    lock = _Lock("records")
+    if not lock.take(wait=30):
+        raise Stop("Another command keeps the record of paid requests busy. Try again later.")
+    try:
+        yield
+    finally:
+        lock.drop()
+
+
+def _tidy_up() -> None:
+    """Remove old records, and the lock files of commands that have ended."""
+    for path, record in _every_record():
+        if time.time() - record["at"] > _KEPT_FOR.get(record.get("kind", ""), 24 * _HOUR):
+            _forget(path)
+    for file in os.listdir(_locks()):
+        name, ext = os.path.splitext(file)
+        lock = _Lock(name)
+        if ext == ".lock" and name != "records" and lock.take():
+            lock.drop()
+            _forget(lock.path)
+
+
+def _locks() -> str:
+    return os.path.join(home(), "locks")
 
 
 def _records() -> str:
@@ -332,53 +434,93 @@ def once(
     *,
     again: bool = False,
     fixed: bool = False,
+    keep: bool = True,
 ) -> tuple[dict[str, Any], bool]:
     """Do paid ``work`` unless the same request was made just before; return ``(result, new)``.
 
     A finished request gives its result again. One that never got an answer stops here, because
     it may have been billed. ``again`` goes past both; with ``fixed``, for requests that always
-    have the same result, only past the second.
+    have the same result, only past the second. Nothing goes past a request that is still running.
+    Without ``keep`` the record says only that the request was made, not what came back.
     """
-    for path, record in _every_record():
-        if time.time() - record["at"] > _KEPT_FOR.get(record.get("kind", ""), 24 * _HOUR):
-            _forget(path)
-    path = os.path.join(_records(), f"{kind}-{fingerprint(*request)}.json")
-    old = _load(path)
-    if old and time.time() - old["at"] < _SAME_FOR.get(kind, _HOUR):
-        result = old.get("result") or {}
-        if old["state"] == "done" and (fixed or not again):
-            # A lost file is made anew, except a video: its job can still be fetched for free.
-            if kind == "video" or all(map(os.path.isfile, result.get("saved_to") or [])):
-                note = f"Same request as {ago(old['at'])}: this is its result, nothing was billed "
-                return dict(result, note=note + "now. --again makes a new one."), False
-        if old["state"] == "sent" and not again:
-            raise _unanswered(old["at"])
-    _forget(path)
+    name = f"{kind}-{fingerprint(*request)}"
+    path, running = os.path.join(_records(), f"{name}.json"), _Lock(name)
+    with _alone():
+        _tidy_up()
+        old = _load(path)
+        if not running.take():  # Held as long as the work goes on, so this one is alive.
+            raise _unanswered(old["at"] if old else time.time(), running=True)
+        try:
+            found = _earlier(kind, old, again, fixed)
+            if not found:
+                sent = {"kind": kind, "at": time.time(), "state": "sent"}
+                _write_private(path, json.dumps(sent))
+        except BaseException:
+            running.drop()
+            raise
     try:
-        os.makedirs(_records(), mode=0o700, exist_ok=True)
-        # "x" lets only one of two commands that start together go on.
-        with open(path, "x", encoding="utf-8") as handle:
-            json.dump({"kind": kind, "at": time.time(), "state": "sent"}, handle)
-    except FileExistsError:
-        raise _unanswered(time.time()) from None
-    except OSError as exc:
-        raise Stop(f"Can't write to {_records()}: {exc.strerror}. {OUTSIDE}") from None
+        return (found, False) if found else (_pay(kind, path, work, keep), True)
+    finally:
+        running.drop()
+
+
+def _earlier(
+    kind: str, old: Optional[dict[str, Any]], again: bool, fixed: bool
+) -> Optional[dict[str, Any]]:
+    """The result of the same request, or ``None`` when it may go out."""
+    if not old or time.time() - old["at"] >= _SAME_FOR.get(kind, _HOUR):
+        return None
+    result = old.get("result") or {}
+    if old["state"] == "done" and (fixed or not again):
+        # A lost file is made anew, except a video: its job can still be fetched for free.
+        if kind == "video" or all(map(os.path.isfile, result.get("saved_to") or [])):
+            note = f"Same request as {ago(old['at'])}: this is its result, nothing was billed "
+            return dict(result, note=note + "now. --again makes a new one.")
+    if old["state"] == "sent" and not again:
+        raise _unanswered(old["at"])
+    if old["state"] == "not kept" and not again:
+        raise Stop(
+            f"The same request was answered and billed {ago(old['at'])}, but the answer was not "
+            "kept, because OPENGATEWAY_KEEP_CHATS was off. Nothing was sent or billed now. Send it "
+            "once more with --again only if the user wants to pay for it again.",
+            MAYBE_BILLED,
+        )
+    return None
+
+
+def _pay(kind: str, path: str, work: Callable[[], dict[str, Any]], keep: bool) -> dict[str, Any]:
     try:
         result = work()
     except Stop as stop:
         if stop.code != MAYBE_BILLED:
-            _forget(path)
+            with contextlib.suppress(Stop), _alone():
+                _forget(path)
         raise
-    record = {"kind": kind, "at": time.time(), "state": "done", "result": result}
-    _write_private(path, json.dumps(record, ensure_ascii=False))
-    return result, True
+    record: dict[str, Any] = {"kind": kind, "at": time.time(), "state": "not kept"}
+    if keep:
+        record.update(state="done", result=result)
+    try:
+        with _alone():
+            _write_private(path, json.dumps(record, ensure_ascii=False))
+    except (Stop, ValueError) as exc:
+        # It is paid for, so the caller gets it all the same. main() reports the trouble.
+        unrecorded.append(
+            "The request was carried out and billed, and its result was given, but no record of it "
+            f"could be kept: {exc} Tell the user, and don't send it again, or it is billed twice."
+        )
+    return result
 
 
-def _unanswered(then: float) -> Stop:
+def _unanswered(then: float, *, running: bool = False) -> Stop:
+    if running:
+        return Stop(
+            f"The same request was sent {ago(then)} by a command that is still running. Nothing "
+            "was sent now, and --again can't change that. Wait for that command to end.",
+            MAYBE_BILLED,
+        )
     return Stop(
-        f"The same request was sent {ago(then)} and its answer has not arrived. If that command "
-        "is still running, wait for it. If it was cut off, it may have been billed: tell the user, "
-        "and send it once more with --again only if they want that.",
+        f"The same request was sent {ago(then)} and its answer has not arrived. It may have been "
+        "billed: tell the user, and send it once more with --again only if they want that.",
         MAYBE_BILLED,
     )
 
@@ -386,6 +528,10 @@ def _unanswered(then: float) -> Stop:
 # --- chats that can be carried on --------------------------------------------------------
 
 KEPT_HOURS = 24
+
+
+def chats_kept() -> bool:
+    return os.environ.get("OPENGATEWAY_KEEP_CHATS", "").strip().lower() != "off"
 
 
 def _talk(talk_id: str) -> str:
@@ -445,8 +591,10 @@ def videos() -> list[dict[str, Any]]:
 
 
 def update_video(job_id: str, *, over: bool = False, **fields: Any) -> None:
-    for path, record in _every_record():
-        if record.get("kind") == "video" and (record.get("result") or {}).get("job_id") == job_id:
-            record["result"].update(fields)
-            record["state"] = "over" if over else record["state"]
-            _write_private(path, json.dumps(record, ensure_ascii=False))
+    with _alone():
+        for path, record in _every_record():
+            result = record.get("result") or {}
+            if record.get("kind") == "video" and result.get("job_id") == job_id:
+                result.update(fields)
+                record["state"] = "over" if over else record["state"]
+                _write_private(path, json.dumps(record, ensure_ascii=False))

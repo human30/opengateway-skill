@@ -10,6 +10,7 @@ if sys.version_info < (3, 9):
 
 import argparse
 import base64
+import contextlib
 import getpass
 import json
 import math
@@ -31,6 +32,7 @@ from og_http import (
     Reply,
     Unanswered,
     multipart,
+    picture_type,
     read_error,
     retry_after,
 )
@@ -39,6 +41,7 @@ from og_local import MAYBE_BILLED, Stop, Target, load_media, load_text, once
 LOGIN = f'{"python" if os.name == "nt" else "python3"} "{os.path.abspath(__file__)}" login'
 MIB = 1024 * 1024
 MAX_IMAGE, MAX_IMAGES, MAX_AUDIO = 20 * MIB, 32 * MIB, 100 * MIB
+MAX_JUDGED, MAX_QUESTIONS = 8, 64  # Pictures and questions in one decision.
 
 CHAT_MODEL = "deepseek/deepseek-v4.1-flash-eco"
 # Who answers when the asked model is blocked, in this order. They come from other companies,
@@ -159,6 +162,9 @@ def cost(
         if name.lower() == size.lower():
             return {"estimated_cost_usd": plain(number(rate) * units)}
     count = tokens(usage)
+    for name, rate in (("tokens_in", "prompt"), ("tokens_out", "completion")):
+        if number(count.get(name)) and pricing.get(rate) is None:
+            return {"price": price_text(entry)}  # A price that is missing is not a price of 0.
     cached = number(count.get("tokens_cached"))
     total = (number(count.get("tokens_in")) - cached) * number(pricing.get("prompt"))
     total += cached * number(pricing.get("input_cache_read") or pricing.get("prompt"))
@@ -223,7 +229,7 @@ def chat(args: argparse.Namespace, gateway: Gateway) -> None:
 
     def answer(each: argparse.Namespace, line: list[str], responses: bool) -> dict[str, Any]:
         result = ask(each, gateway, turns, line, responses)
-        return {**result, **keep(each, gateway, turns[-1], result["text"])}
+        return {**result, **keep(each, gateway, turns[-1], result)}
 
     def work() -> dict[str, Any]:
         if several:
@@ -233,24 +239,44 @@ def chat(args: argparse.Namespace, gateway: Gateway) -> None:
     # The list as it was asked for, so that a change in the catalog is no new request.
     who = several or [args.model, wanted_fallbacks(args)]
     request = [who, prompt, images, options, args.conversation]
-    result, new = once("chat", request, work, again=args.again)
+    result, new = once("chat", request, work, again=args.again, keep=local.chats_kept())
     if not several:
         words = finish(result, args, gateway, new)
         give_text(words or "(The model returned no text.)", target, "md", result)
         return
-    said, spent = [], []
+    said = []
     for each, one in zip(asked, result["answers"]):
         if "error" in one:
             words = f"(No answer. {one['error']})"
         else:
             words = finish(one, each, gateway, new) or "(The model returned no text.)"
-            spent.append(one)
         said.append(f"## {each.model}\n\n{words}")
     if new:
-        exact = all("cost_usd" in one for one in spent)
-        total = sum(number(one.get("cost_usd", one.get("estimated_cost_usd"))) for one in spent)
-        result["total_cost_usd" if exact else "estimated_total_cost_usd"] = plain(total)
+        result.update(total_cost(several, result["answers"]))
     give_text("\n\n".join(said), target, "md", result)
+
+
+def total_cost(several: list[str], answers: list[dict[str, Any]]) -> dict[str, Any]:
+    """What a comparison cost. A sum that leaves a model out is never called the total."""
+    costs, unpriced, exact = [], [], True
+    for model, one in zip(several, answers):
+        exact = exact and ("cost_usd" in one or "error" in one)
+        if "cost_usd" in one or "estimated_cost_usd" in one:
+            costs.append(number(one.get("cost_usd", one.get("estimated_cost_usd"))))
+        elif "error" not in one or one.get("may_be_billed"):
+            unpriced.append(model)
+    name = "total_cost_usd" if exact else "estimated_total_cost_usd"
+    result: dict[str, Any] = {}
+    if costs:
+        result["partial_" + name if unpriced else name] = plain(sum(costs))
+    return {**result, **left_out(unpriced)}
+
+
+def left_out(unpriced: list[str]) -> dict[str, Any]:
+    if not unpriced:
+        return {}
+    note = f"There is no full total, because the cost of {', '.join(unpriced)} is not known here."
+    return {"unpriced_models": unpriced, "note": note}
 
 
 def compared(args: argparse.Namespace) -> list[str]:
@@ -276,16 +302,21 @@ def carry_on(args: argparse.Namespace) -> list[dict[str, Any]]:
     return turns
 
 
-def keep(args: argparse.Namespace, gateway: Gateway, turn: Any, words: str) -> dict[str, Any]:
-    """Keep this turn on the computer, so that it can be carried on."""
-    if not words or os.environ.get("OPENGATEWAY_KEEP_CHATS", "").strip().lower() == "off":
+def keep(
+    args: argparse.Namespace, gateway: Gateway, turn: Any, result: dict[str, Any]
+) -> dict[str, Any]:
+    """Keep this turn on the computer, so that it can be carried on with the model that answered."""
+    words = result["text"]
+    if not words or not local.chats_kept():
         return {}
 
     def clean(text: Optional[str]) -> Optional[str]:
         return text.replace(gateway.key, "[API key]") if text and gateway.key else text
 
     kept = {"prompt": clean(turn["prompt"]), "images": turn["images"], "answer": clean(words)}
-    kept.update(model=args.model, system=clean(args.system), effort=args.effort)
+    # An unknown name in an answer is no ID to ask for; then it stays with the asked model.
+    model = result["model"] if result.get("instead_of") else args.model
+    kept.update(model=model, system=clean(args.system), effort=args.effort)
     try:
         return {"conversation": local.keep_talk(args.conversation or "", kept)}
     except Stop as stop:
@@ -338,7 +369,13 @@ def ask_all(answer: Any, asked: list[argparse.Namespace], lines: list[Any]) -> l
         words = [f"{each.model}: {stop}" for each, stop in zip(asked, found)]
         raise Stop("No model answered.\n" + "\n".join(words), max(stop.code for stop in found))
     return [
-        {"model": each.model, "error": str(one)} if isinstance(one, Stop) else one
+        {
+            "model": each.model,
+            "error": str(one),
+            **({"may_be_billed": True} if one.code == MAYBE_BILLED else {}),
+        }
+        if isinstance(one, Stop)
+        else one
         for each, one in zip(asked, found)
     ]
 
@@ -350,15 +387,20 @@ def chat_price(
     words = (asked[0].system or "") + "".join(t["prompt"] + t.get("answer", "") for t in turns)
     count, limit, rows = about_tokens(words), asked[0].max_tokens, []
     totals: dict[str, float] = {}
+    unpriced: dict[str, list[str]] = {}
     for each in asked:
         row = {"model": each.model, **cost(gateway, each.model)}
         about = {"estimated_input_cost_usd": 0, "estimated_cost_at_full_length_usd": limit}
         for name, length in about.items():
             usage = {"input_tokens": count, "output_tokens": length}
-            read = {} if length is None else cost(gateway, each.model, usage=usage)
+            if length is None:
+                continue
+            read = cost(gateway, each.model, usage=usage)
             if "estimated_cost_usd" in read:
                 row["about_input_tokens"], row[name] = count, read["estimated_cost_usd"]
-                totals[f"total_{name}"] = totals.get(f"total_{name}", 0) + number(row[name])
+                totals[name] = totals.get(name, 0) + number(row[name])
+            else:
+                unpriced.setdefault(name, []).append(each.model)
         rows.append(row)
     spare = [{"model": model, **cost(gateway, model)} for model in lines[0][0][1:]]
     if asked[0].web:
@@ -369,11 +411,15 @@ def chat_price(
         notes.append("As if nothing came from the model's cache; only the answer shows that.")
     if any(turn["images"] for turn in turns):
         notes.append("The pictures are billed as input tokens too and aren't counted here.")
+    missing = left_out(list(dict.fromkeys(sum(unpriced.values(), []))) if asked[1:] else [])
+    notes += [missing.pop("note")] if missing else []
     note = {"note": " ".join(notes)} if notes else {}
     result: dict[str, Any] = {"dry_run": "Nothing was sent or billed."}
     if len(asked) == 1:
         return {**result, **rows[0], **note, "if_blocked": spare}
-    return {**result, "models": rows, **{k: plain(v) for k, v in totals.items()}, **note}
+    for name, total in totals.items():
+        result[f"{'partial_' if name in unpriced else ''}total_{name}"] = plain(total)
+    return {**result, "models": rows, **missing, **note}
 
 
 def wanted_fallbacks(args: argparse.Namespace) -> list[str]:
@@ -436,8 +482,9 @@ def ask(
                 line, tools = line[1:], names
             else:
                 raise
-    model = who_answered(str(result.get("model") or ""), line)
-    result["model"] = model or result.get("model") or line[0]
+    said = str(result.get("model") or "")
+    model = who_answered(said, line) if said else line[0]
+    result["model"] = model or said
     if model and model != args.model:
         result["instead_of"] = args.model
     return result
@@ -462,7 +509,12 @@ def give_text(words: str, target: Optional[Target], ext: str, details: dict[str,
     """Text goes to the file that was asked for, or else to stdout with the details apart."""
     if target:
         known = target.asked if target.asked in ("md", "txt", "json", "html", "csv") else ext
-        details["saved_to"] = [target.save(words.encode("utf-8"), known)]
+        try:
+            details["saved_to"] = [target.save(words.encode("utf-8"), known)]
+        except Stop:
+            print(words, flush=True)  # It was paid for, so it must not get lost.
+            show(details, sys.stderr)
+            raise
         details["characters"] = len(words)
         show(details)
         return
@@ -502,7 +554,7 @@ def chat_request(
                 body["input"].append({"type": "message", "role": "assistant", "content": parts})
         if args.system:
             body["instructions"] = args.system
-        if args.max_tokens:
+        if args.max_tokens is not None:
             body["max_output_tokens"] = args.max_tokens
         if args.effort:
             body["reasoning"] = {"effort": args.effort}
@@ -522,7 +574,7 @@ def chat_request(
         if "answer" in turn:
             body["messages"].append({"role": "assistant", "content": turn["answer"]})
     body["stream_options"] = {"include_usage": True}
-    if args.max_tokens:
+    if args.max_tokens is not None:
         body["max_completion_tokens"] = args.max_tokens
     if args.effort:
         body["reasoning_effort"] = args.effort
@@ -735,7 +787,7 @@ def image(args: argparse.Namespace, gateway: Gateway) -> None:
         for item in payload.get("data") or []:
             try:
                 paths.append(save_picture(gateway, item, target))
-            except (NoAnswer, NotSent, ValueError) as exc:
+            except (NoAnswer, NotSent, ValueError, OSError, Stop) as exc:
                 trouble = str(exc)
         if not paths:
             raise Unanswered(trouble)
@@ -747,17 +799,21 @@ def image(args: argparse.Namespace, gateway: Gateway) -> None:
     if new:
         result.update(cost(gateway, args.model, units=len(result["saved_to"])))
         if len(result["saved_to"]) < args.n:
-            result["note"] = f"Only {len(result['saved_to'])} of {args.n} pictures arrived."
+            result["note"] = (
+                f"Only {len(result['saved_to'])} of {args.n} pictures arrived. The others may have "
+                "been billed too."
+            )
     media(args, target, result, new)
 
 
-def save_picture(gateway: Gateway, item: dict[str, Any], target: Target) -> str:
+def save_picture(gateway: Gateway, item: Any, target: Target) -> str:
+    if not isinstance(item, dict):
+        raise NoAnswer("a picture had an unexpected form")
     if item.get("b64_json"):
         data = str(item["b64_json"])
         raw = base64.b64decode(data.partition("base64,")[2] or data)
-        return target.save(raw, local.extension(local.sniff(raw), "png"))
-    known = target.asked in ("png", "jpg", "jpeg", "webp")
-    return gateway.download(str(item.get("url") or ""), target, target.asked if known else "png")
+        return target.save(raw, picture_type(raw))
+    return gateway.download(str(item.get("url") or ""), target, "png", picture=True)
 
 
 # --- video -------------------------------------------------------------------------------
@@ -824,13 +880,17 @@ def video_status(args: argparse.Namespace, gateway: Gateway) -> None:
         time.sleep(min(6.0, max(0.5, deadline - time.monotonic())))
     order["status"] = status
     if status in VIDEO_OVER:
-        local.update_video(job_id, over=True, status=status)
+        with contextlib.suppress(Stop):  # Why the job failed matters more.
+            local.update_video(job_id, over=True, status=status)
         error = job.get("error")
         reason = error.get("message") if isinstance(error, dict) else error
         raise Stop(f"The video job ended as {status}: {reason or 'no reason given'}.")
     if status in VIDEO_DONE:
         order["saved_to"] = [fetch_video(gateway, path, job, target)]
-        local.update_video(job_id, status=status, saved_to=order["saved_to"])
+        try:
+            local.update_video(job_id, status=status, saved_to=order["saved_to"])
+        except Stop as stop:
+            order["note"] = f"The video is saved, but the record of it is not: {stop}"
     else:
         order["progress"] = job.get("progress")
         order["next"] = "Not ready yet. Run this again in a minute; never order it again."
@@ -869,6 +929,8 @@ def fetch_video(gateway: Gateway, path: str, job: dict[str, Any], target: Target
 
 
 def decide(args: argparse.Namespace, gateway: Gateway) -> None:
+    if len(args.image) > MAX_JUDGED:
+        raise Stop(f"decide takes at most {MAX_JUDGED} pictures with --image. Nothing was sent.")
     state: Any = one_text(args)
     if state.lstrip()[:1] in ("{", "["):
         try:
@@ -924,9 +986,15 @@ def read_questions(args: argparse.Namespace) -> dict[str, Any]:
             entry["criteria"] = {name.strip(): about.strip() or None for name, _, about in pairs}
         elif kind == "score":
             entry["criteria"] = options
-        questions[f"q{len(questions) + 1}"] = entry
-    if not 1 <= len(questions) <= 64:
-        raise Stop("Ask 1 to 64 questions with --ask, --choose, --rate or --questions.")
+        place = len(questions) + 1
+        while f"q{place}" in questions:  # The file may use such names as well.
+            place += 1
+        questions[f"q{place}"] = entry
+    if not 1 <= len(questions) <= MAX_QUESTIONS:
+        raise Stop(
+            f"Ask 1 to {MAX_QUESTIONS} questions in all, with --ask, --choose, --rate or "
+            "--questions."
+        )
     return questions
 
 
@@ -1057,6 +1125,12 @@ def login(args: argparse.Namespace) -> None:
 # --- the command line --------------------------------------------------------------------
 
 
+def at_least_one(text: str) -> int:
+    if not re.fullmatch(r"\+?0*[1-9][0-9]*", text.strip()):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number of 1 or more")
+    return int(text)
+
+
 def parser() -> argparse.ArgumentParser:
     main_parser = argparse.ArgumentParser(
         prog="opengateway.py",
@@ -1066,6 +1140,12 @@ def parser() -> argparse.ArgumentParser:
         "3 it may have been billed, so tell the user before repeating it.",
     )
     commands = main_parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    again = "send and bill the very same request once more; only when the user wants that"
+    again_embed = (
+        "send a batch once more, and bill it, if its answer never arrived; only when the user "
+        "wants that. Vectors that did arrive within the last hour are still used again for free"
+    )
 
     def add(name: str, run: Any, about: str, model: Optional[str] = None, **more: Any) -> Any:
         command = commands.add_parser(name, help=about, description=about, **more)
@@ -1079,7 +1159,7 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument(
                 "--again",
                 action="store_true",
-                help="send and bill the very same request once more; only when the user wants that",
+                help=again_embed if run is embed else again,
             )
         return command
 
@@ -1118,7 +1198,9 @@ def parser() -> argparse.ArgumentParser:
     )
     c.add_argument("--system", help="standing instructions")
     c.add_argument("--effort", help="reasoning effort: none, minimal, low, medium, high, xhigh")
-    c.add_argument("--max-tokens", type=int)
+    c.add_argument(
+        "--max-tokens", type=at_least_one, metavar="N", help="longest answer, 1 or more"
+    )
     c.add_argument("--temperature", type=float)
     c.add_argument("--json", action="store_true", help="ask for a JSON object")
     c.add_argument("--out", metavar="PATH", help="save the answer there instead of printing it")
@@ -1202,7 +1284,7 @@ def parser() -> argparse.ArgumentParser:
             type=lambda text, kind=kind: (kind, text),
         )
     c.add_argument("--questions", metavar="PATH", help="JSON file, for exact criteria")
-    c.add_argument("--image", **several, help="up to 8")
+    c.add_argument("--image", **several, help=f"up to {MAX_JUDGED}")
     c.add_argument("--frame", **several, help="video frames in order")
     c.add_argument("--fps", type=float, default=1.0, help="of the frames")
 
@@ -1242,7 +1324,9 @@ def main() -> int:
             if args.run is not models and not args.dry_run:
                 raise  # Prices are public.
         args.run(args, Gateway(key))
-        return 0
+        if not local.unrecorded:
+            return 0
+        message, code = "", MAYBE_BILLED
     except Stop as stop:
         message, code = str(stop), stop.code
     except BrokenPipeError:  # Somebody read only the start of the output, as "| head" does.
@@ -1255,6 +1339,8 @@ def main() -> int:
         traceback.print_exc()
         message = f"Unexpected {type(exc).__name__}. A paid request may have been billed."
         code = MAYBE_BILLED
+    if local.unrecorded:
+        message, code = " ".join(filter(None, [message, *local.unrecorded])), MAYBE_BILLED
     print("Error: " + (message.replace(key, "[API key]") if key else message), file=sys.stderr)
     return code
 

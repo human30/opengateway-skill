@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -14,9 +15,17 @@ import threading
 import time
 import unittest
 
-from fake_gateway import ECO, HAIKU, KEY, LUNA, MP3, MP4, WAV, Gateway, error, hang_up, png, slow
+from unittest import mock
+
+from fake_gateway import (
+    ECO, HAIKU, KEY, LUNA, MODELS, MP3, MP4, WAV, Gateway, error, hang_up, png, slow,
+)  # fmt: skip
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+
+import og_local  # noqa: E402
+
 SOL = "openai/gpt-6-sol"
 SCRIPT = os.path.join(ROOT, "scripts", "opengateway.py")
 
@@ -81,6 +90,22 @@ class Case(unittest.TestCase):
     def read(self, path):
         with open(path, "rb") as handle:
             return handle.read()
+
+    def records(self):
+        folder = os.path.join(self.home, ".config", "opengateway", "requests")
+        return [os.path.join(folder, name) for name in sorted(os.listdir(folder))]
+
+    def record_fails(self, path):
+        """Let the request to ``path`` succeed, and the record of it fail as on a broken disk."""
+
+        def rule(http, body):
+            folder = os.path.join(self.home, ".config", "opengateway", "requests")
+            shutil.rmtree(folder)
+            with open(folder, "w"):
+                pass
+            self.gateway.answer(http, path, body)
+
+        self.gateway.next(path, rule)
 
     def sent(self, path, index=-1):
         return json.loads(self.gateway.posts(path)[index][3])
@@ -204,6 +229,27 @@ class ChatTest(Case):
         self.gateway.next("/models", error(500, ""))
         self.run_it("chat", "ho", "--model", "openai/gpt-6-sol", "--fallback", "none")
         self.assertEqual(len(self.gateway.posts("/responses")), 2)
+
+    def test_token_limit_must_be_positive(self):
+        for model in (ECO, SOL):
+            for limit in ("0", "-5", "1.5", "many"):
+                said = self.error("chat", "hi", "--model", model, f"--max-tokens={limit}", code=2)
+                self.assertIn("not a whole number of 1 or more", said)
+        self.assertEqual(self.gateway.requests, [])
+        self.run_it("chat", "hi", "--max-tokens", "1")
+        self.assertEqual(self.sent("/chat/completions")["max_completion_tokens"], 1)
+        self.run_it("chat", "hi", "--model", SOL, "--max-tokens", "1")
+        self.assertEqual(self.sent("/responses")["max_output_tokens"], 1)
+
+    def test_answer_that_cannot_be_saved_is_printed(self):
+        def rule(http, body):
+            os.rmdir(os.path.join(self.work, "out"))
+            self.gateway.answer(http, "/chat/completions", body)
+
+        self.gateway.next("/chat/completions", rule)
+        out, err = self.run_it("chat", "hi", "--out", "out/", code=3)
+        self.assertEqual(out.strip(), "You said: hi")
+        self.assertIn("could not be saved", err)
 
     def test_web_search(self):
         self.gateway.next("/responses", error(400, "", "Unknown tool type web_search"))
@@ -344,7 +390,8 @@ class CompareTest(Case):
         self.assertEqual((eco["model"], eco["cost_usd"]), (ECO, "0.0001"))
         self.assertIn("may already have been billed", luna["error"])
         self.assertEqual((sol["model"], sol["estimated_cost_usd"]), (SOL, "0.000044"))
-        self.assertEqual(details["estimated_total_cost_usd"], "0.000144")
+        self.assertEqual(details["partial_estimated_total_cost_usd"], "0.000144")
+        self.assertEqual(details["unpriced_models"], [LUNA])  # It may have been billed.
         bodies = [json.loads(r[3]) for r in self.gateway.posts("/chat/completions")]
         self.assertEqual([body for body in bodies if "extra" in body], [])  # Nobody stands in.
         again = json.loads(self.ask(models=[ECO, LUNA, SOL])[1])
@@ -378,6 +425,46 @@ class CompareTest(Case):
         self.assertEqual(shown["total_estimated_input_cost_usd"], "0.00013013")
         self.assertEqual(shown["total_estimated_cost_at_full_length_usd"], "0.00075013")
         self.assertEqual([r for r in self.gateway.requests if r[0] == "POST"], [])
+
+    def without_price(self, model, *names):
+        """Let the catalog leave out prices of ``model``."""
+        models = json.loads(json.dumps(MODELS))
+        pricing = next(m for m in models if m["id"] == model)["pricing"]
+        for name in names:
+            del pricing[name]
+        catalog = lambda http, _: http.send(200, {"data": models})  # noqa: E731
+        self.gateway.next("/models", catalog)
+
+    def test_a_sum_without_every_price_is_no_total(self):
+        for lost in (("prompt", "completion"), ("completion",)):
+            self.without_price(SOL, *lost)
+            details = json.loads(self.ask(" ".join(lost), models=[ECO, SOL])[1])
+            self.assertEqual(details["partial_estimated_total_cost_usd"], "0.0001")
+            self.assertEqual(details["unpriced_models"], [SOL])
+            self.assertIn(f"the cost of {SOL} is not known", details["note"])
+            self.assertEqual([name for name in details if name.endswith("total_cost_usd")],
+                             ["partial_estimated_total_cost_usd"])  # fmt: skip
+            self.assertNotIn("estimated_cost_usd", details["answers"][1])
+
+    def test_a_refused_model_cost_nothing_and_leaves_the_total_whole(self):
+        self.gateway.blocked[LUNA] = (402, "")
+        details = json.loads(self.ask()[1])
+        self.assertEqual(details["total_cost_usd"], "0.0001")
+        self.assertNotIn("unpriced_models", details)
+
+    def test_the_price_beforehand_names_models_without_one(self):
+        self.without_price(LUNA, "prompt", "completion")
+        shown = json.loads(self.ask("hi", "--max-tokens", "10", "--dry-run")[0])
+        self.assertEqual(shown["unpriced_models"], [LUNA])
+        self.assertIn("There is no full total", shown["note"])
+        self.assertEqual(shown["partial_total_estimated_input_cost_usd"], "0.00000003")
+        self.assertEqual(shown["partial_total_estimated_cost_at_full_length_usd"], "0.00000123")
+        self.assertEqual([name for name in shown if name.startswith("total_")], [])
+        # The input alone has a full total when only the price of the output is missing.
+        self.without_price(LUNA, "completion")
+        shown = json.loads(self.ask("hi", "--max-tokens", "10", "--dry-run")[0])
+        self.assertEqual(shown["total_estimated_input_cost_usd"], "0.00000013")
+        self.assertIn("partial_total_estimated_cost_at_full_length_usd", shown)
 
     def test_wrong_choices_cost_nothing(self):
         self.assertIn("--compare alone", self.ask("hi", "--model", HAIKU, code=1)[1])
@@ -437,6 +524,27 @@ class ConversationTest(Case):
         _, sol = self.ask("one", "--compare", ECO, "--compare", SOL)["answers"]
         self.assertEqual(self.ask("two", "--continue", sol["conversation"])["model"], SOL)
 
+    def test_a_stand_in_carries_the_chat_on(self):
+        self.gateway.blocked[ECO] = (429, "")
+        first = self.ask("one")
+        self.assertEqual((first["model"], first["instead_of"]), (LUNA, ECO))
+        self.gateway.blocked.clear()
+        second = self.ask("two", "--continue", first["conversation"])
+        self.assertEqual(second["model"], LUNA)
+        self.assertNotIn("instead_of", second)
+        body = self.sent("/chat/completions")
+        self.assertEqual((body["model"], body["extra"]), (LUNA, {"fallbacks": [HAIKU]}))
+
+    def test_a_stand_in_that_does_not_say_its_name_carries_the_chat_on(self):
+        events = [{"choices": [{"delta": {"content": "Hi"}, "finish_reason": "stop"}]}]
+        self.gateway.next(
+            "/chat/completions", error(401, "model_access_denied"),
+            lambda http, _: http.stream(events),
+        )  # fmt: skip
+        first = self.ask("one")
+        self.assertEqual((first["model"], first["instead_of"]), (LUNA, ECO))
+        self.assertEqual(self.ask("two", "--continue", first["conversation"])["model"], LUNA)
+
     def test_the_price_counts_all_turns_as_if_nothing_were_cached(self):
         first = self.ask("a" * 400)["conversation"]
         shown = self.result("chat", "b" * 400, "--continue", first, "--dry-run")
@@ -471,6 +579,35 @@ class ConversationTest(Case):
         self.assertNotIn("conversation", self.ask("hi", OPENGATEWAY_KEEP_CHATS="off"))
         folder = os.path.join(self.home, ".config", "opengateway", "conversations")
         self.assertFalse(os.path.exists(folder))
+
+    def test_unkept_answers_are_in_no_file_and_not_paid_twice(self):
+        off = {"OPENGATEWAY_KEEP_CHATS": "off"}
+        several = ("--compare", ECO, "--compare", SOL)
+        for args in (("secret question",), ("secret question", *several)):
+            self.run_it("chat", *args, **off)
+            paid = len(self.gateway.requests)
+            for env in (off, {}):
+                said = self.error("chat", *args, code=3, **env)
+                self.assertIn("answered and billed less than a minute ago", said)
+                self.assertIn("Nothing was sent or billed now", said)
+            posts = [r for r in self.gateway.requests[paid:] if r[0] == "POST"]
+            self.assertEqual(posts, [])
+        for path in self.records():
+            self.assertEqual(sorted(json.loads(self.read(path))), ["at", "kind", "state"])
+        for folder, _, names in os.walk(self.home):
+            for name in names:
+                raw = self.read(os.path.join(folder, name))
+                for words in (b"You said", b"secret question", b"Hello from"):
+                    self.assertNotIn(words, raw)
+        self.assertEqual(self.run_it("chat", "secret question", "--again", **off)[0].strip(),
+                         "You said: secret question")  # fmt: skip
+        self.assertEqual(len(self.gateway.posts("/chat/completions")), 3)
+
+    def test_other_results_are_still_kept_then(self):
+        recording = self.file("a.mp3", MP3)
+        for _ in range(2):
+            self.run_it("transcribe", recording, OPENGATEWAY_KEEP_CHATS="off")
+        self.assertEqual(len(self.gateway.posts("/audio/transcriptions")), 1)
 
     def test_an_answer_that_cannot_be_kept_still_arrives(self):
         self.file(os.path.join("home", ".config", "opengateway", "conversations"), "in the way")
@@ -515,10 +652,85 @@ class MoneyTest(Case):
         while not self.gateway.posts("/audio/speech"):
             time.sleep(0.05)
         self.assertIn("still running", self.error("speak", "hello", code=3))
+        self.assertIn("still running", self.error("speak", "hello", "--again", code=3))
         process.kill()
         process.communicate()
         self.assertIn("less than a minute ago", self.error("speak", "hello", code=3))
         self.assertEqual(len(self.gateway.posts("/audio/speech")), 1)
+
+    def start_together(self, *args, count=6):
+        """Start the same command several times. The answer waits until all but one have ended."""
+        ended = threading.Event()
+
+        def rule(http, body):
+            ended.wait(60)
+            self.gateway.answer(http, "/images/generations", body)
+
+        self.gateway.next("/images/generations", *[rule] * count)
+        before = len(self.gateway.posts("/images/generations"))
+        commands = [self.start(*args) for _ in range(count)]
+        until = time.monotonic() + 30
+        while sum(c.poll() is not None for c in commands) < count - 1 and time.monotonic() < until:
+            time.sleep(0.05)
+        ended.set()
+        said = [command.communicate(timeout=60)[1].decode("utf-8") for command in commands]
+        self.gateway.rules.clear()
+        codes = sorted(command.returncode for command in commands)
+        self.assertEqual(codes, [0] + [3] * (count - 1), said)
+        self.assertEqual(sum("still running" in words for words in said), count - 1, said)
+        self.assertEqual(len(self.gateway.posts("/images/generations")), before + 1)
+
+    def test_commands_that_start_together_pay_once(self):
+        self.start_together("image", "a cat")
+        # The record of an earlier request that no longer counts must not open the way for two.
+        record = json.loads(self.read(self.records()[0]))
+        with open(self.records()[0], "w", encoding="utf-8") as handle:
+            json.dump({**record, "at": time.time() - 2 * 3600}, handle)
+        self.start_together("image", "a cat")
+        self.start_together("image", "a cat", "--again")
+        self.assertIn("nothing was billed now", self.result("image", "a cat")["note"])
+
+    def test_result_arrives_though_its_record_fails(self):
+        self.record_fails("/videos")
+        out, err = self.run_it("video", "waves", code=3)
+        self.assertEqual(json.loads(out)["job_id"], "video_1")
+        self.assertIn("video-status video_1", json.loads(out)["next"])
+        self.assertIn("carried out and billed", err)
+        self.assertIn("don't send it again", err)
+
+    def test_answer_arrives_though_its_record_fails(self):
+        self.record_fails("/chat/completions")
+        out, err = self.run_it("chat", "hi", code=3)
+        self.assertEqual(out.strip(), "You said: hi")
+        self.assertIn("carried out and billed", err)
+
+    def test_full_disk_after_paying_still_blocks_the_same_request(self):
+        work = mock.Mock(return_value={"job_id": "video_9"})
+        replace, calls = os.replace, []
+
+        def full(source, target):
+            calls.append(target)
+            if len(calls) == 2:  # The first one notes that the request goes out.
+                raise OSError(28, "No space left on device")
+            replace(source, target)
+
+        self.addCleanup(og_local.unrecorded.clear)
+        with mock.patch.object(og_local, "home", return_value=self.home):
+            with mock.patch("os.replace", full):
+                result, new = og_local.once("video", ["waves"], work)
+            self.assertEqual((result, new), ({"job_id": "video_9"}, True))
+            self.assertIn("No space left", og_local.unrecorded[0])
+            self.assertEqual(len(os.listdir(os.path.join(self.home, "requests"))), 1)
+            with self.assertRaises(og_local.Stop) as caught:
+                og_local.once("video", ["waves"], work)
+        self.assertEqual(caught.exception.code, og_local.MAYBE_BILLED)
+        self.assertEqual(work.call_count, 1)
+
+    def test_lock_files_do_not_pile_up(self):
+        for number in range(3):
+            self.run_it("chat", f"hi {number}")
+        folder = os.path.join(self.home, ".config", "opengateway", "locks")
+        self.assertLessEqual(len(os.listdir(folder)), 2)
 
     def test_same_request_gives_the_same_result(self):
         first = self.result("image", "a cat")
@@ -592,15 +804,48 @@ class MediaTest(Case):
         self.assertEqual(self.read(edited["saved_to"][0]), png())
         self.assertEqual(self.gateway.posts("/images/edits")[0][3].count(b'name="image"'), 2)
 
-    def test_image_by_address(self):
-        def by_url(http, body):
-            address = self.gateway.url.replace("/v1", "") + "/v1/files/video_1.mp4"
-            http.send(200, {"data": [{"url": address}, {"url": "http://10.0.0.1/x.png"}]})
+    def by_address(self, *files):
+        """Answer with addresses at which ``files`` are found."""
+        address = self.gateway.url + "/files/{}"
+        for number, raw in enumerate(files):
+            self.gateway.next(f"/files/{number}", lambda http, _, raw=raw: http.send(200, raw))
+        data = [{"url": address.format(number)} for number in range(len(files))]
+        data.append({"url": "http://10.0.0.1/x.png"})
+        self.gateway.next("/images/generations", lambda http, _: http.send(200, {"data": data}))
 
-        self.gateway.next("/images/generations", by_url)
+    def test_image_by_address(self):
+        self.by_address(png())
         result = self.result("image", "a cat", "--n", "2")
-        self.assertEqual(self.read(result["saved_to"][0]), MP4)
+        self.assertEqual(self.read(result["saved_to"][0]), png())
         self.assertIn("Only 1 of 2", result["note"])
+
+    def test_every_kind_of_picture_gets_its_own_extension(self):
+        webp = b"RIFF\x24\x00\x00\x00WEBPVP8 " + b"\x00" * 40
+        kinds = {".png": png(), ".jpg": b"\xff\xd8\xff\xe0" + b"\x00" * 40, ".webp": webp}
+        self.by_address(*kinds.values())
+        fetched = self.result("image", "a cat", "--n", "3", "--out", "cat.png")["saved_to"]
+        data = [{"b64_json": base64.b64encode(raw).decode()} for raw in kinds.values()]
+        self.gateway.next("/images/generations", lambda http, _: http.send(200, {"data": data}))
+        sent = self.result("image", "a dog", "--n", "3", "--out", "dog.png")["saved_to"]
+        for paths in (fetched, sent):
+            self.assertEqual([os.path.splitext(path)[1] for path in paths], list(kinds))
+            self.assertEqual([self.read(path) for path in paths], list(kinds.values()))
+
+    def test_what_is_not_a_picture_is_not_saved(self):
+        broken = (MP4, b"<html>Sorry</html>", b'{"error": "expired"}', b"\x89PN")
+        for number, raw in enumerate(broken):
+            self.by_address(raw)
+            self.error("image", f"a cat {number}", code=3)
+            self.by_address(raw, png())
+            result = self.result("image", f"cats {number}", "--n", "2")
+            self.assertEqual([self.read(path) for path in result["saved_to"]], [png()])
+            self.assertIn("Only 1 of 2", result["note"])
+            data = [{"b64_json": base64.b64encode(raw).decode()}, "odd"]
+            answer = lambda http, _, data=data: http.send(200, {"data": data})  # noqa: E731
+            self.gateway.next("/images/generations", answer)
+            said = self.error("image", f"a dog {number}", code=3)
+            self.assertIn("may already have been billed", said)
+        self.assertEqual(len(os.listdir(self.work)), len(broken))
 
     def test_video_from_order_to_file(self):
         order = self.result("video", "waves", "--seconds", "8", "--ratio", "9:16")
@@ -677,6 +922,46 @@ class JudgeTest(Case):
         self.error("decide", "text")
         self.error("decide", "text", "--choose", "Which? | one")
 
+    def asked(self, first, last, *extra):
+        """A command with q``first`` to q``last`` in a file and the ``extra`` questions."""
+        entry = {"type": "noul", "instructions": "In the file?"}
+        listed = {f"q{number}": entry for number in range(first, last + 1)}
+        path = self.file("q.json", json.dumps(listed))
+        flags = [part for question in extra for part in ("--ask", question)]
+        return ("decide", "text", "--questions", path, *flags)
+
+    def test_given_question_names_are_never_taken(self):
+        entry = {"type": "noul", "instructions": "In the file?"}
+        listed = {"q2": entry, "q4": entry}
+        path = self.file("q.json", json.dumps(listed))
+        result = self.result(
+            "decide", "text", "--questions", path,
+            "--ask", "One?", "--ask", "Two?", "--ask", "Three?",
+        )  # fmt: skip
+        sent = self.sent("/decisions")["questions"]
+        self.assertEqual({name: sent[name] for name in listed}, listed)
+        added = {name: q["instructions"] for name, q in sent.items() if name not in listed}
+        self.assertEqual(added, {"q3": "One?", "q5": "Two?", "q6": "Three?"})
+        self.assertEqual(set(result["answers"]), set(sent))
+
+    def test_the_limit_counts_all_questions(self):
+        args = self.asked(1, 63, "Another?")
+        self.result(*args)
+        self.assertEqual(len(self.sent("/decisions")["questions"]), 64)
+        for first, last in ((1, 64), (2, 65)):
+            args = self.asked(first, last, "Another?")
+            self.assertIn("1 to 64 questions in all", self.error(*args))
+        self.assertEqual(len(self.gateway.posts("/decisions")), 1)
+
+    def test_at_most_eight_pictures(self):
+        flags = ["--image", self.file("a.png", png())] * 8
+        self.result("decide", "photo", "--ask", "A cat?", *flags)
+        self.assertEqual(len(self.sent("/decisions")["images"]), 8)
+        asked = len(self.gateway.requests)
+        said = self.error("decide", "photo", "--ask", "A cat?", *flags, "--image", "missing.png")
+        self.assertIn("at most 8 pictures", said)  # Said before any of them is read.
+        self.assertEqual(len(self.gateway.requests), asked)
+
     def test_pictures_change_the_model(self):
         self.result("decide", "photo", "--ask", "A cat?", "--image", self.file("a.png", png()))
         self.assertEqual(self.sent("/decisions")["model"], "sionic-ai/jev-omni")
@@ -686,6 +971,12 @@ class JudgeTest(Case):
         self.assertEqual((result["count"], result["dimensions"]), (2, 2))
         rows = json.loads(self.read(result["saved_to"][0]))["data"]
         self.assertEqual(rows[1], {"text": "three", "embedding": [5.0, 1.0]})
+
+    def test_again_keeps_vectors_that_arrived(self):
+        self.result("embed", "one")
+        self.assertIn("nothing was billed now", self.result("embed", "one", "--again")["note"])
+        self.assertEqual(len(self.gateway.posts("/embeddings")), 1)
+        self.assertIn("used again for free", " ".join(self.run_it("embed", "--help")[0].split()))
 
     def test_ranking(self):
         texts = self.file("texts.txt", "a\n\nlonger text\n")
