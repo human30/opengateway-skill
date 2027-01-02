@@ -24,7 +24,9 @@ from fake_gateway import (
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
+import og_http  # noqa: E402
 import og_local  # noqa: E402
+import opengateway  # noqa: E402
 
 SOL = "openai/gpt-6-sol"
 SCRIPT = os.path.join(ROOT, "scripts", "opengateway.py")
@@ -332,7 +334,7 @@ class FallbackTest(Case):
 
     def test_switched_off_or_chosen(self):
         self.gateway.blocked[ECO] = (429, "")
-        self.assertIn("HTTP 429", self.error("chat", "hi", "--fallback", "none"))
+        self.assertIn("HTTP 429", self.error("chat", "hi", "--fallback", "none", code=3))
         self.assertEqual(self.lines(), [[ECO]])
         self.assertEqual(self.details("--fallback", HAIKU, "--fallback", LUNA)["model"], HAIKU)
         self.assertEqual(self.lines()[-1], [ECO, HAIKU, LUNA])
@@ -372,6 +374,34 @@ class FallbackTest(Case):
         self.gateway.next("/chat/completions", hang_up)
         self.error("chat", "hu", code=3)
         self.assertEqual(len(self.lines()), 4)
+
+    def test_overloaded_529_moves_on_after_retries(self):
+        busy = error(529, "overloaded")
+        self.gateway.next("/chat/completions", busy, busy, busy)
+        self.assertEqual(self.details()["model"], LUNA)
+        self.assertEqual(len(self.lines()), 4)
+
+    def test_maybe_billed_never_switches_endpoint_or_falls_back(self):
+        cases = (
+            (500, "unsupported_endpoint"),
+            (500, "model_access_denied"),
+            (500, "model_not_found"),
+            (500, "concurrency_limit_exceeded"),
+            (529, ""),
+            (529, "other"),
+        )
+        for status, code in cases:
+            with self.subTest(status=status, code=code):
+                before = len(self.gateway.posts("/chat/completions"))
+                self.gateway.next("/chat/completions", error(status, code))
+                prompt = f"doubt {status} {code}"
+                said = self.error("chat", prompt, code=3)
+                self.assertIn("may already have been billed", said)
+                self.assertEqual(self.gateway.posts("/responses"), [])
+                self.assertEqual(len(self.gateway.posts("/chat/completions")), before + 1)
+                again = self.error("chat", prompt, code=3)
+                self.assertIn("--again only if", again)
+                self.assertEqual(len(self.gateway.posts("/chat/completions")), before + 1)
 
 
 class CompareTest(Case):
@@ -524,6 +554,87 @@ class CompareTest(Case):
         shown = json.loads(self.ask("hi", "--max-tokens", "10", "--dry-run")[0])
         self.assertEqual(shown["total_estimated_input_cost_usd"], "0.00000013")
         self.assertIn("partial_total_estimated_cost_at_full_length_usd", shown)
+
+    def with_pricing(self, model, pricing):
+        """Let the catalog report ``pricing`` for ``model``."""
+        models = json.loads(json.dumps(MODELS))
+        next(m for m in models if m["id"] == model)["pricing"] = pricing
+        catalog = lambda http, _: http.send(200, {"data": models})  # noqa: E731
+        self.gateway.next("/models", catalog)
+
+    def test_free_and_zero_input_models_are_priced(self):
+        for number, pricing in enumerate(
+            ({"prompt": "0", "completion": "0"}, {"prompt": 0, "completion": 0})
+        ):
+            with self.subTest(pricing=pricing):
+                self.with_pricing(SOL, pricing)
+                details = json.loads(self.ask(f"free {number}", models=[ECO, SOL])[1])
+                self.assertEqual(details["answers"][1]["estimated_cost_usd"], "0")
+                self.assertEqual(details["estimated_total_cost_usd"], "0.0001")
+                self.assertNotIn("unpriced_models", details)
+                self.with_pricing(SOL, pricing)
+                args = (f"free {number}", "--max-tokens", "10", "--dry-run")
+                shown = json.loads(self.ask(*args, models=[ECO, SOL])[0])
+                sol = shown["models"][1]
+                self.assertEqual(sol["price"], "$0 in, $0 out per 1M tokens")
+                self.assertEqual(sol["estimated_input_cost_usd"], "0")
+                self.assertEqual(sol["estimated_cost_at_full_length_usd"], "0")
+                self.assertNotIn("unpriced_models", shown)
+                self.assertEqual(shown["total_estimated_input_cost_usd"], "0.00000006")
+                self.assertEqual(shown["total_estimated_cost_at_full_length_usd"], "0.00000126")
+        self.with_pricing(SOL, {"prompt": "0", "completion": "0.00001"})
+        shown = json.loads(self.ask("hi", "--max-tokens", "10", "--dry-run", models=[ECO, SOL])[0])
+        sol = shown["models"][1]
+        self.assertEqual(sol["price"], "$0 in, $10.00 out per 1M tokens")
+        self.assertEqual(sol["estimated_input_cost_usd"], "0")
+        self.assertEqual(sol["estimated_cost_at_full_length_usd"], "0.0001")
+        self.assertNotIn("unpriced_models", shown)
+        self.assertEqual(shown["total_estimated_input_cost_usd"], "0.00000003")
+        self.assertEqual(shown["total_estimated_cost_at_full_length_usd"], "0.00010123")
+
+    def test_blank_or_invalid_prices_are_unpriced(self):
+        for number, bad in enumerate(("", "   ", "free", "nan", "inf", "-0.001", False, True)):
+            with self.subTest(bad=bad):
+                self.with_pricing(SOL, {"prompt": bad, "completion": "0.00001"})
+                details = json.loads(self.ask(f"bad {number}", models=[ECO, SOL])[1])
+                sol = details["answers"][1]
+                self.assertNotIn("estimated_cost_usd", sol)
+                self.assertEqual(sol["price"], "unknown in, $10.00 out per 1M tokens")
+                self.assertEqual(details["unpriced_models"], [SOL])
+                self.assertEqual(details["partial_estimated_total_cost_usd"], "0.0001")
+                self.assertEqual(
+                    [name for name in details if name.endswith("total_cost_usd")],
+                    ["partial_estimated_total_cost_usd"],
+                )
+        self.with_pricing(SOL, {"prompt": "", "completion": "0.00001"})
+        shown = json.loads(self.ask("hi", "--max-tokens", "10", "--dry-run", models=[ECO, SOL])[0])
+        self.assertEqual(shown["unpriced_models"], [SOL])
+        self.assertEqual(shown["models"][1]["price"], "unknown in, $10.00 out per 1M tokens")
+        self.assertNotIn("estimated_input_cost_usd", shown["models"][1])
+        self.assertNotIn("estimated_cost_at_full_length_usd", shown["models"][1])
+        self.assertEqual(shown["partial_total_estimated_input_cost_usd"], "0.00000003")
+        self.assertEqual(shown["partial_total_estimated_cost_at_full_length_usd"], "0.00000123")
+        self.assertEqual([name for name in shown if name.startswith("total_")], [])
+        self.with_pricing(SOL, {"prompt": "0.000002", "completion": ""})
+        details = json.loads(self.ask("blank out", models=[ECO, SOL])[1])
+        self.assertNotIn("estimated_cost_usd", details["answers"][1])
+        self.assertEqual(details["answers"][1]["price"], "$2.00 in, unknown out per 1M tokens")
+        self.assertEqual(details["unpriced_models"], [SOL])
+
+    def test_zero_cache_read_rate_is_not_billed_at_prompt_price(self):
+        self.gateway.cached = 1
+        for number, cache_rate in enumerate((0, 0.0, "0")):
+            with self.subTest(cache_rate=cache_rate):
+                pricing = {
+                    "prompt": "0.000002",
+                    "completion": "0.00001",
+                    "input_cache_read": cache_rate,
+                }
+                self.with_pricing(SOL, pricing)
+                _, err = self.run_it("chat", f"cache {number}", "--model", SOL)
+                details = json.loads(err)
+                # 1 fresh * 2e-6 + 1 cached * 0 + 4 out * 1e-5 = 0.000042 (not 0.000044).
+                self.assertEqual(details["estimated_cost_usd"], "0.000042")
 
     def test_wrong_choices_cost_nothing(self):
         self.assertIn("--compare alone", self.ask("hi", "--model", HAIKU, code=1)[1])
@@ -684,11 +795,49 @@ class MoneyTest(Case):
         )
         self.run_it("decide", "text", "--ask", "Is it?")
         self.assertEqual(len(self.gateway.posts("/decisions")), 3)
-        for status, code, exit_code in ((500, "", 3), (429, "budget_exceeded", 1), (400, "x", 1)):
+        for status, code, exit_code in ((500, "", 3), (429, "budget_exceeded", 3), (400, "x", 1)):
             self.gateway.next("/decisions", error(status, code))
             before = len(self.gateway.posts("/decisions"))
             self.error("decide", f"text {status}", "--ask", "Is it?", code=exit_code)
             self.assertEqual(len(self.gateway.posts("/decisions")), before + 1)
+
+    def test_non_overloaded_529_and_unexpected_statuses_preserve_sent_record(self):
+        cases = (
+            (529, ""),
+            (529, "other"),
+            (429, ""),
+            (429, "rate_limit_exceeded"),
+            (499, ""),
+            (409, "conflict"),
+            (408, ""),
+            (302, ""),
+        )
+        for status, code in cases:
+            with self.subTest(status=status, code=code):
+                before = len(self.gateway.posts("/decisions"))
+                if status == 302:
+                    rule = lambda http, _: http.send(  # noqa: E731
+                        302, b"", headers=[("Location", "/elsewhere")]
+                    )
+                else:
+                    rule = error(status, code)
+                self.gateway.next("/decisions", rule)
+                text = f"doubt {status} {code}"
+                said = self.error("decide", text, "--ask", "Is it?", code=3)
+                self.assertIn("may already have been billed", said)
+                self.assertEqual(len(self.gateway.posts("/decisions")), before + 1)
+                again = self.error("decide", text, "--ask", "Is it?", code=3)
+                self.assertIn("--again only if", again)
+                self.assertEqual(len(self.gateway.posts("/decisions")), before + 1)
+        # Explicitly rejected 4xx (including 451) and budget_unavailable are not MAYBE_BILLED.
+        self.gateway.next("/decisions", error(451, "legal"))
+        said = self.error("decide", "legal text", "--ask", "Is it?", code=1)
+        self.assertNotIn("may already have been billed", said)
+        self.assertIn("answers", self.result("decide", "legal text", "--ask", "Is it?"))
+        before = len(self.gateway.posts("/decisions"))
+        self.gateway.next("/decisions", error(503, "budget_unavailable"))
+        self.assertIn("answers", self.result("decide", "budget retry", "--ask", "Is it?"))
+        self.assertEqual(len(self.gateway.posts("/decisions")), before + 2)
 
     def test_lost_answer_blocks_the_same_request(self):
         self.gateway.next("/images/generations", hang_up)
@@ -1118,6 +1267,160 @@ class LookUpTest(Case):
     def test_cost(self):
         self.gateway.next("/generation", error(404, "generation_pending"))
         self.assertEqual(self.result("cost", "chatcmpl-1")["total_cost"], 0.000123)
+
+
+class PricingAndClassificationUnitTest(unittest.TestCase):
+    def test_rate_parsing(self):
+        for bad in (
+            None,
+            True,
+            False,
+            "",
+            "   ",
+            "abc",
+            "nan",
+            "inf",
+            "-inf",
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -0.01,
+            "-1",
+        ):
+            self.assertIsNone(opengateway._rate(bad), repr(bad))
+        self.assertEqual(opengateway._rate(0), 0.0)
+        self.assertEqual(opengateway._rate("0"), 0.0)
+        self.assertEqual(opengateway._rate("-0.0"), 0.0)
+        self.assertEqual(opengateway._rate(" 0.00001 "), 0.00001)
+
+    def test_price_text_distinguishes_free_unit_and_unknown_models(self):
+        free_chat = {
+            "id": "free/chat",
+            "endpoints": ["chat_completions"],
+            "pricing": {"prompt": "0", "completion": "0"},
+        }
+        self.assertEqual(opengateway.price_text(free_chat), "$0 in, $0 out per 1M tokens")
+        missing = {"id": "free/missing", "endpoints": ["chat_completions"], "pricing": {}}
+        self.assertEqual(
+            opengateway.price_text(missing),
+            "unknown here; see https://opengateway.ai/models/free/missing",
+        )
+        blank = {
+            "id": "free/blank",
+            "endpoints": ["chat_completions"],
+            "pricing": {"prompt": "", "completion": "   "},
+        }
+        self.assertEqual(
+            opengateway.price_text(blank),
+            "unknown here; see https://opengateway.ai/models/free/blank",
+        )
+        unit_known = {
+            "id": opengateway.IMAGE_MODEL,
+            "endpoints": ["images_generations"],
+            "pricing": {"prompt": "0", "completion": "0"},
+        }
+        self.assertIn("$0.010 per image", opengateway.price_text(unit_known))
+        unit_unknown = {
+            "id": "other/img",
+            "endpoints": ["images_generations"],
+            "pricing": {"prompt": "0", "completion": "0"},
+        }
+        self.assertEqual(
+            opengateway.price_text(unit_unknown),
+            "unknown here; see https://opengateway.ai/models/other/img",
+        )
+        embed_model = {
+            "id": "embed/m",
+            "endpoints": ["embeddings"],
+            "pricing": {"prompt": "0.00000005", "completion": "0"},
+        }
+        self.assertEqual(opengateway.price_text(embed_model), "$0.05 in per 1M tokens")
+
+    def test_cost_empty_usage_and_all_cached_zero_rate(self):
+        gateway = og_http.Gateway()
+        gateway.models = [
+            {
+                "id": "free/chat",
+                "endpoints": ["chat_completions"],
+                "pricing": {"prompt": "0", "completion": "0"},
+            },
+            {
+                "id": "cached/chat",
+                "endpoints": ["chat_completions"],
+                "pricing": {
+                    "prompt": "0.000002",
+                    "completion": "0.00001",
+                    "input_cache_read": 0,
+                },
+            },
+        ]
+        self.assertEqual(
+            opengateway.cost(gateway, "free/chat"), {"price": "$0 in, $0 out per 1M tokens"}
+        )
+        usage = {"prompt_tokens": 5, "completion_tokens": 3}
+        self.assertEqual(
+            opengateway.cost(gateway, "free/chat", usage=usage),
+            {"estimated_cost_usd": "0"},
+        )
+        self.assertEqual(
+            opengateway.cost(
+                gateway,
+                "cached/chat",
+                usage={
+                    "input_tokens": 5,
+                    "input_tokens_details": {"cached_tokens": 5},
+                    "output_tokens": 0,
+                },
+            ),
+            {"estimated_cost_usd": "0"},
+        )
+        # Blank usage.cost falls back to catalog pricing instead of reporting $0.
+        self.assertEqual(
+            opengateway.cost(
+                gateway,
+                "cached/chat",
+                usage={"prompt_tokens": 2, "completion_tokens": 4, "cost": ""},
+            ),
+            {"estimated_cost_usd": "0.000044"},
+        )
+
+    def test_refused_and_is_blocked_classification(self):
+        for status in (400, 401, 402, 403, 404, 405, 413, 415, 422, 451):
+            exc = og_http.Refused(status, "x", "no", paid=True)
+            self.assertEqual(exc.code, og_local.FAILED, status)
+        for status, code in (
+            (429, "concurrency_limit_exceeded"),
+            (529, "overloaded"),
+            (503, "budget_unavailable"),
+        ):
+            self.assertTrue(og_http._turned_away(status, code))
+            exc = og_http.Refused(status, code, "no", paid=True)
+            self.assertEqual(exc.code, og_local.FAILED)
+        for status, code in (
+            (529, ""),
+            (529, "other"),
+            (429, ""),
+            (429, "rate_limit_exceeded"),
+            (409, "conflict"),
+            (499, ""),
+            (408, ""),
+            (302, ""),
+            (500, "unsupported_endpoint"),
+        ):
+            self.assertFalse(og_http._turned_away(status, code))
+            exc = og_http.Refused(status, code, "no", paid=True)
+            self.assertEqual(exc.code, og_local.MAYBE_BILLED, (status, code))
+        gateway = og_http.Gateway()
+        overloaded = og_http.Refused(529, "overloaded", "no", paid=True)
+        self.assertTrue(opengateway.is_blocked(overloaded, gateway, ECO))
+        self.assertFalse(
+            opengateway.is_blocked(og_http.Refused(529, "", "no", paid=True), gateway, ECO)
+        )
+        self.assertFalse(
+            opengateway.is_blocked(
+                og_http.Refused(500, "model_access_denied", "no", paid=True), gateway, ECO
+            )
+        )
 
 
 class SkillFileTest(unittest.TestCase):

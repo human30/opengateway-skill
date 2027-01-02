@@ -32,6 +32,7 @@ ATTEMPTS = 3
 MAX_ANSWER = 256 * 1024 * 1024
 MAX_VIDEO = 1024 * 1024 * 1024
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
+_REJECTED = frozenset({400, 401, 402, 403, 404, 405, 413, 415, 422, 451})
 _PROXY_APPS = ipaddress.ip_network("198.18.0.0/15")
 
 TELL_USER = (
@@ -61,7 +62,7 @@ class Refused(Stop):
     """OpenGateway answered with an error."""
 
     def __init__(self, status: int, code: str, message: str, *, paid: bool):
-        doubt = paid and (status >= 500 or status == 408) and not _turned_away(status, code)
+        doubt = paid and status not in _REJECTED and not _turned_away(status, code)
         said = f"OpenGateway answered HTTP {status}{f' ({code})' if code else ''}: {message}"
         parts = [said.rstrip(".") + ".", _HINTS.get(code, ""), TELL_USER if doubt else ""]
         super().__init__(" ".join(filter(None, parts)), *([MAYBE_BILLED] if doubt else []))
@@ -365,7 +366,7 @@ def read_error(reply: Reply) -> tuple[str, str]:
 def _turned_away(status: int, code: str) -> bool:
     """True for the answers that OpenGateway documents as "rejected before it started"."""
     return (
-        status == 529
+        (status == 529 and code == "overloaded")
         or (status == 429 and code == "concurrency_limit_exceeded")
         or (status == 503 and code == "budget_unavailable")
     )

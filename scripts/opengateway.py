@@ -102,11 +102,40 @@ def from_stdin() -> str:
 # --- prices ------------------------------------------------------------------------------
 
 
+_UNIT_ENDPOINTS = frozenset(
+    {"audio_speech", "audio_transcriptions", "images_generations", "images_edits", "videos"}
+)
+_CHAT_ENDPOINTS = frozenset({"chat_completions", "responses"})
+
+
 def number(value: Any) -> float:
     try:
         return float(value)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _rate(value: Any) -> Optional[float]:
+    """A price per unit or token, or None when it isn't known. That is not 0, which is free."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        rate = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(rate) or rate < 0:
+        return None
+    return 0.0 if rate == 0 else rate
+
+
+def _zero_is_free(model: dict[str, Any]) -> bool:
+    """Whether 0 in the catalog means free, not a placeholder for a unit-billed model."""
+    if str(model.get("id") or "") in UNIT_PRICES:
+        return False
+    endpoints = set(model.get("endpoints") or [])
+    return not endpoints or bool(endpoints - _UNIT_ENDPOINTS)
 
 
 def dollars(value: float) -> str:
@@ -115,19 +144,34 @@ def dollars(value: float) -> str:
 
 def plain(value: float) -> str:
     """A small amount without an exponent: 0.00002, not 2e-05."""
-    return f"{value:.8f}".rstrip("0").rstrip(".")
+    return f"{value + 0.0:.8f}".rstrip("0").rstrip(".")
 
 
 def price_text(model: dict[str, Any]) -> str:
     """One line on what a catalog model costs."""
-    model_id, pricing = str(model.get("id") or ""), model.get("pricing") or {}
-    if pricing.get("video_per_second"):
-        rates = pricing["video_per_second"].items()
-        return ", ".join(f"{dollars(number(price))} per second at {size}" for size, price in rates)
-    prompt, completion = number(pricing.get("prompt")), number(pricing.get("completion"))
-    if prompt or completion:
-        text = f"{dollars(prompt * 1e6)} in"
-        text += f", {dollars(completion * 1e6)} out" if completion else ""
+    model_id = str(model.get("id") or "")
+    pricing = model.get("pricing")
+    pricing = pricing if isinstance(pricing, dict) else {}
+    seconds = pricing.get("video_per_second")
+    if isinstance(seconds, dict) and seconds:
+        rates = [(size, _rate(price)) for size, price in seconds.items()]
+        return ", ".join(
+            f"{'unknown' if rate is None else dollars(rate)} per second at {size}"
+            for size, rate in rates
+        )
+    prompt, completion = _rate(pricing.get("prompt")), _rate(pricing.get("completion"))
+    endpoints = set(model.get("endpoints") or [])
+    is_chat = bool(_CHAT_ENDPOINTS & endpoints)
+    if (
+        prompt
+        or completion
+        or (prompt is not None and _zero_is_free(model))
+        or (completion is not None and is_chat)
+    ):
+        read = "unknown" if prompt is None else dollars(prompt * 1e6)
+        made = "unknown" if completion is None else dollars(completion * 1e6)
+        show_out = bool(completion) or is_chat or (completion is not None and not endpoints)
+        text = f"{read} in" + (f", {made} out" if show_out else "")
         discount = pricing.get("discount_percent")
         return f"{text} per 1M tokens" + (f" ({discount}% off included)" if discount else "")
     if model_id in UNIT_PRICES:
@@ -147,29 +191,49 @@ def cost(
 ) -> dict[str, Any]:
     """The cost as OpenGateway reports it, else worked out, else the price."""
     usage = usage if isinstance(usage, dict) else {}
-    if usage.get("cost") is not None:
-        return {"cost_usd": plain(number(usage["cost"]))}
-    if model in UNIT_PRICES and units:
-        return {"estimated_cost_usd": plain(UNIT_PRICES[model][0] * units)}
+    reported = _rate(usage.get("cost"))
+    if reported is not None:
+        return {"cost_usd": plain(reported)}
+    if model in UNIT_PRICES:
+        if units:
+            return {"estimated_cost_usd": plain(UNIT_PRICES[model][0] * units)}
+        return {"price": price_text({"id": model})}
     entry: dict[str, Any] = {"id": model}
-    if model not in UNIT_PRICES:
-        try:
-            entry = next((m for m in catalog(gateway) if m["id"] == model), entry)
-        except Stop:
-            pass  # A missing price must not hide a result that was paid for.
-    pricing = entry.get("pricing") or {}
-    for name, rate in (pricing.get("video_per_second") or {}).items():
-        if name.lower() == size.lower():
-            return {"estimated_cost_usd": plain(number(rate) * units)}
+    try:
+        entry = next((m for m in catalog(gateway) if m["id"] == model), entry)
+    except Stop:
+        pass  # A missing price must not hide a result that was paid for.
+    pricing = entry.get("pricing")
+    pricing = pricing if isinstance(pricing, dict) else {}
+    seconds = pricing.get("video_per_second")
+    for name, rate in seconds.items() if isinstance(seconds, dict) else ():
+        if size and units and name.lower() == size.lower():
+            per_second = _rate(rate)
+            if per_second is not None:
+                return {"estimated_cost_usd": plain(per_second * units)}
     count = tokens(usage)
-    for name, rate in (("tokens_in", "prompt"), ("tokens_out", "completion")):
-        if number(count.get(name)) and pricing.get(rate) is None:
-            return {"price": price_text(entry)}  # A price that is missing is not a price of 0.
-    cached = number(count.get("tokens_cached"))
-    total = (number(count.get("tokens_in")) - cached) * number(pricing.get("prompt"))
-    total += cached * number(pricing.get("input_cache_read") or pricing.get("prompt"))
-    total += number(count.get("tokens_out")) * number(pricing.get("completion"))
-    return {"estimated_cost_usd": plain(total)} if total else {"price": price_text(entry)}
+    tokens_in = _rate(count.get("tokens_in")) or 0.0
+    tokens_out = _rate(count.get("tokens_out")) or 0.0
+    if not tokens_in and not tokens_out:
+        return {"price": price_text(entry)}
+    prompt = _rate(pricing.get("prompt"))
+    reread = _rate(pricing.get("input_cache_read"))
+    completion = _rate(pricing.get("completion"))
+    cached = min(_rate(count.get("tokens_cached")) or 0.0, tokens_in)
+    fresh = tokens_in - cached
+    cache_rate = prompt if reread is None else reread
+    if (
+        (fresh and prompt is None)
+        or (cached and cache_rate is None)
+        or (tokens_out and completion is None)
+    ):
+        return {"price": price_text(entry)}  # A price that is missing is not a price of 0.
+    total = (
+        fresh * (prompt or 0.0) + cached * (cache_rate or 0.0) + tokens_out * (completion or 0.0)
+    )
+    if total == 0 and not _zero_is_free(entry):
+        return {"price": price_text(entry)}
+    return {"estimated_cost_usd": plain(total)}
 
 
 def tokens(usage: Any) -> dict[str, Any]:
@@ -496,6 +560,8 @@ def ask(
             result = read_chat(gateway.post(*body))
             break
         except Refused as exc:
+            if exc.code == MAYBE_BILLED:
+                raise
             no_search = bool(args.web and exc.status in (400, 422))
             no_search = no_search and bool(re.search("tool|search", exc.message, re.IGNORECASE))
             if exc.error == "unsupported_endpoint" and not responses:
@@ -516,11 +582,13 @@ def ask(
 
 def is_blocked(exc: Refused, gateway: Gateway, model: str) -> bool:
     """Whether ``model`` was refused before it started, for a reason that another may not have."""
+    if exc.code == MAYBE_BILLED:
+        return False
     if exc.error == "model_not_found":  # A mistyped --model has to stay an error.
         return model == CHAT_MODEL or model in [m["id"] for m in gateway.models or []]
     if exc.error in ("model_access_denied", "unsupported_endpoint", "concurrency_limit_exceeded"):
         return True
-    return exc.status == 529
+    return exc.status == 529 and exc.error == "overloaded"
 
 
 def who_answered(said: str, line: list[str]) -> str:
