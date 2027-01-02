@@ -252,31 +252,50 @@ def chat(args: argparse.Namespace, gateway: Gateway) -> None:
             words = finish(one, each, gateway, new) or "(The model returned no text.)"
         said.append(f"## {each.model}\n\n{words}")
     if new:
-        result.update(total_cost(several, result["answers"]))
+        result.update(total_cost(several, result["answers"], args.web))
     give_text("\n\n".join(said), target, "md", result)
 
 
-def total_cost(several: list[str], answers: list[dict[str, Any]]) -> dict[str, Any]:
-    """What a comparison cost. A sum that leaves a model out is never called the total."""
-    costs, unpriced, exact = [], [], True
+def total_cost(several: list[str], answers: list[dict[str, Any]], web: bool) -> dict[str, Any]:
+    """What a comparison cost. A sum that leaves something out is never called the total."""
+    costs, unpriced, unsure, fees, exact = [], [], [], 0.0, True
     for model, one in zip(several, answers):
         exact = exact and ("cost_usd" in one or "error" in one)
-        if "cost_usd" in one or "estimated_cost_usd" in one:
-            costs.append(number(one.get("cost_usd", one.get("estimated_cost_usd"))))
+        if "cost_usd" in one:  # What OpenGateway reports has the searches in it.
+            costs.append(number(one["cost_usd"]))
+        elif "estimated_cost_usd" in one:
+            costs.append(number(one["estimated_cost_usd"]))
+            if web and model in SEARCH_PRICES and one.get("searches"):
+                fees += one["searches"] * number(SEARCH_PRICES[model].lstrip("$"))
+            elif web:
+                unsure.append(model)
         elif "error" not in one or one.get("may_be_billed"):
             unpriced.append(model)
     name = "total_cost_usd" if exact else "estimated_total_cost_usd"
     result: dict[str, Any] = {}
     if costs:
-        result["partial_" + name if unpriced else name] = plain(sum(costs))
-    return {**result, **left_out(unpriced)}
+        result["partial_" + name if unpriced or unsure else name] = plain(sum(costs) + fees)
+    missing = left_out(unpriced, unsure)
+    if fees:
+        note = f"The sum includes {dollars(fees)} for web searches (prices read "
+        note += f"{SEARCH_PRICES_READ}), which the single estimates leave out."
+        missing["note"] = " ".join(filter(None, [note, missing.get("note")]))
+    return {**result, **missing}
 
 
-def left_out(unpriced: list[str]) -> dict[str, Any]:
-    if not unpriced:
-        return {}
-    note = f"There is no full total, because the cost of {', '.join(unpriced)} is not known here."
-    return {"unpriced_models": unpriced, "note": note}
+def left_out(unpriced: list[str], unsure: list[str]) -> dict[str, Any]:
+    """Name the models whose whole cost, or whose web searches, a sum leaves out."""
+    result: dict[str, Any] = {}
+    notes = []
+    if unpriced:
+        result["unpriced_models"] = unpriced
+        notes.append(f"the cost of {', '.join(unpriced)} is not known here")
+    if unsure:
+        result["unpriced_searches"] = unsure
+        notes.append(f"the sum leaves out what web searches cost with {', '.join(unsure)}")
+    if notes:
+        result["note"] = f"There is no full total, because {', and '.join(notes)}."
+    return result
 
 
 def compared(args: argparse.Namespace) -> list[str]:
@@ -411,14 +430,19 @@ def chat_price(
         notes.append("As if nothing came from the model's cache; only the answer shows that.")
     if any(turn["images"] for turn in turns):
         notes.append("The pictures are billed as input tokens too and aren't counted here.")
-    missing = left_out(list(dict.fromkeys(sum(unpriced.values(), []))) if asked[1:] else [])
-    notes += [missing.pop("note")] if missing else []
+    missing: dict[str, Any] = {}
+    if asked[1:]:
+        # How often a model will search, nobody knows before it has answered.
+        searching = [each.model for each in asked if each.web]
+        missing = left_out(list(dict.fromkeys(sum(unpriced.values(), []))), searching)
+        notes += [missing.pop("note")] if missing else []
     note = {"note": " ".join(notes)} if notes else {}
     result: dict[str, Any] = {"dry_run": "Nothing was sent or billed."}
     if len(asked) == 1:
         return {**result, **rows[0], **note, "if_blocked": spare}
     for name, total in totals.items():
-        result[f"{'partial_' if name in unpriced else ''}total_{name}"] = plain(total)
+        partial = name in unpriced or asked[0].web
+        result[f"{'partial_' if partial else ''}total_{name}"] = plain(total)
     return {**result, "models": rows, **missing, **note}
 
 

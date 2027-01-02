@@ -446,6 +446,65 @@ class CompareTest(Case):
                              ["partial_estimated_total_cost_usd"])  # fmt: skip
             self.assertNotIn("estimated_cost_usd", details["answers"][1])
 
+    def searching(self, *counts):
+        """Let the models asked first answer after that many searches each."""
+
+        def rule(http, body):
+            asked = json.loads(body)["model"]
+            response = {
+                "id": "resp_1", "model": asked, "status": "completed",
+                "output": [{"type": "web_search_call"}] * counts[[ECO, LUNA].index(asked)],
+                "usage": {"input_tokens": 2, "output_tokens": 4},
+            }  # fmt: skip
+            events = [
+                {"type": "response.output_text.delta", "delta": "News"},
+                {"type": "response.completed", "response": response},
+            ]
+            http.stream(events, done=False)
+
+        self.gateway.next("/responses", *[rule] * len(counts))
+
+    def test_known_search_prices_are_in_the_total(self):
+        details = json.loads(self.ask("news?", "--web")[1])
+        self.assertEqual(details["estimated_total_cost_usd"], "0.01700274")
+        self.assertIn("includes $0.017 for web searches", details["note"])
+        self.assertNotIn("unpriced_searches", details)
+        self.searching(3, 2)
+        details = json.loads(self.ask("more news?", "--web")[1])
+        self.assertEqual(details["estimated_total_cost_usd"], "0.04100274")
+
+    def test_unknown_search_prices_make_the_total_partial(self):
+        details = json.loads(self.ask("news?", "--web", models=[ECO, SOL])[1])
+        self.assertEqual(details["partial_estimated_total_cost_usd"], "0.00704454")
+        self.assertNotIn("estimated_total_cost_usd", details)
+        self.assertEqual(details["unpriced_searches"], [SOL])
+        self.assertNotIn("unpriced_models", details)
+        self.assertIn(f"leaves out what web searches cost with {SOL}", details["note"])
+
+    def test_searches_that_were_not_counted_make_the_total_partial(self):
+        self.searching(1, 0)
+        details = json.loads(self.ask("news?", "--web")[1])
+        self.assertEqual(details["partial_estimated_total_cost_usd"], "0.00700274")
+        self.assertEqual(details["unpriced_searches"], [LUNA])
+
+    def test_reported_costs_have_the_searches_in_them(self):
+        def rule(http, body):
+            done = {"id": "r", "status": "completed", "output": [{"type": "web_search_call"}],
+                    "usage": {"input_tokens": 2, "output_tokens": 4, "cost": 0.01}}  # fmt: skip
+            http.stream([{"type": "response.completed", "response": done}], done=False)
+
+        self.gateway.next("/responses", rule, rule)
+        details = json.loads(self.ask("news?", "--web")[1])
+        self.assertEqual(details["total_cost_usd"], "0.02")
+        self.assertNotIn("note", details)
+
+    def test_the_price_beforehand_leaves_out_searches(self):
+        shown = json.loads(self.ask("hi", "--web", "--max-tokens", "10", "--dry-run")[0])
+        self.assertEqual(shown["partial_total_estimated_cost_at_full_length_usd"], "0.00000633")
+        self.assertEqual([name for name in shown if name.startswith("total_")], [])
+        self.assertEqual(shown["unpriced_searches"], [ECO, LUNA])
+        self.assertIn("leaves out what web searches cost", shown["note"])
+
     def test_a_refused_model_cost_nothing_and_leaves_the_total_whole(self):
         self.gateway.blocked[LUNA] = (402, "")
         details = json.loads(self.ask()[1])
