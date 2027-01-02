@@ -16,7 +16,7 @@ compatibility: Python 3.9+ and network access. The user enters an OpenGateway AP
 One script does everything. SKILL_DIR is the folder of this file; on Windows use `python`.
 
 ```bash
-python3 SKILL_DIR/scripts/opengateway.py COMMAND --help
+python3 "SKILL_DIR/scripts/opengateway.py" COMMAND --help
 ```
 
 | The user wants | Command | Cost |
@@ -45,13 +45,16 @@ does. When the details beside an answer hold `instead_of`, tell the user which m
 `--web` costs $0.007 a search with Eco and $0.010 with GPT-6 Luna.
 
 `--compare` asks two to five models the same thing at once. Every one is billed, so say so before
-you ask dear ones. Tell the user where the answers differ instead of repeating them all.
+you ask dear ones. A `partial_` total leaves out the `unpriced_models` and the web searches
+of the `unpriced_searches`; say so. Tell the user where the answers differ instead of repeating them
+all.
 
 The details beside an answer hold a `conversation` value. When the user wants to go on with that
-model, pass the value of the latest answer to `--continue`, with only the new question. Don't repeat
-what was said, and leave `--model`, `--effort` and `--web` as they were, or the cheaper cache starts
-over; `tokens_cached` shows what it saved. Chats are kept for 24 hours. If one is gone, start anew
-and put what matters into the prompt.
+model, pass the value of the latest answer to `--continue`, with only the new question. It goes on
+with the model that answered, also when that was a stand-in, so leave `--model` out. Don't repeat
+what was said, and leave `--effort` and `--web` as they were, or the cheaper cache starts over;
+`tokens_cached` shows what it saved. Chats are kept for 24 hours. If one is gone, start anew and put
+what matters into the prompt.
 
 Read `COMMAND --help` for the other options, not the source code. Everything you pass goes to
 OpenGateway and the model's provider; the model sees nothing else of this conversation.
